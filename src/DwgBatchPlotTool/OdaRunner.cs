@@ -67,7 +67,7 @@ namespace DwgBatchPlotTool
     /// </summary>
     internal static class OdaRunner
     {
-        /// <summary>程序目录 (exe 所在目录, 存放 ODA\ / Fonts\ / PlotStyles\)。环境变量 DWGBP_ROOT 可覆盖, 供自检程序使用。</summary>
+        /// <summary>程序目录 (exe 所在目录, 存放 ODA\ / Fonts\ / PlotStyles\)。环境变量 DWGBP_ROOT 可覆盖, 供脚本使用。</summary>
         public static string RootDir
         {
             get

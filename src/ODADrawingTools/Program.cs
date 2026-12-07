@@ -1491,12 +1491,263 @@ namespace ODADrawingTools
       }
     }
 
+    // Teigha 的 FileStreamBuf 在某些机器上无法在系统临时目录创建文件（.NET 的 File.WriteAllText
+    // 却正常），所以用 FileStreamBuf 自身探测候选目录，优先用输出目录，避免整批转换失败。
+    static string ResolvePdfTempDir(string outputPath)
+    {
+      var candidates = new List<string>();
+      string envDir = Environment.GetEnvironmentVariable("DWGBP_TEMP_DIR") ?? "";
+      if (envDir.Length > 0) candidates.Add(envDir);
+      try
+      {
+        string outDir = Path.GetDirectoryName(Path.GetFullPath(outputPath)) ?? "";
+        if (outDir.Length > 0) candidates.Add(outDir);
+      }
+      catch { }
+      try
+      {
+        string exeDir = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location) ?? "";
+        string appDir = Path.GetDirectoryName(exeDir) ?? "";
+        if (appDir.Length > 0) candidates.Add(Path.Combine(appDir, "_tmp"));
+      }
+      catch { }
+      candidates.Add(Path.GetTempPath());
+
+      foreach (string dir in candidates)
+      {
+        if (dir.Length == 0) continue;
+        string probe = "";
+        try
+        {
+          Directory.CreateDirectory(dir);
+          probe = Path.Combine(dir, "dwg2pdf_probe_" + Guid.NewGuid().ToString("N") + ".pdf");
+          using (FileStreamBuf fs = new FileStreamBuf(probe, false, FileShareMode.DenyNo,
+              FileCreationDisposition.CreateAlways)) { }
+          File.Delete(probe);
+          return dir;
+        }
+        catch { try { if (probe.Length > 0) File.Delete(probe); } catch { } }
+      }
+      return Path.GetTempPath();
+    }
+
+    // 图框里的字段按主图文件名分段显示（AcDiesel $(index,N,...dwgname...)）。
+    // ODA 不会重算外部参照里的字段，直接出图会印出图框模板保存时的旧值。
+    // 出图前在临时副本上把这些字段替换成按主图文件名算出的静态文字，不改动用户文件。
+
+    static string ToMTextUnicode(string text)
+    {
+      var sb = new StringBuilder();
+      foreach (char c in text)
+      {
+        if (c == '\\' || c == '{' || c == '}') { sb.Append('\\').Append(c); }
+        else if ((int)c > 127) sb.Append("\\U+").Append(((int)c).ToString("X4"));
+        else sb.Append(c);
+      }
+      return sb.ToString();
+    }
+
+    static string ResolveXrefFullPath(string path, Database db, string hostFile)
+    {
+      if (string.IsNullOrEmpty(path)) return "";
+      try { if (File.Exists(path)) return Path.GetFullPath(path); } catch { }
+      string name = "";
+      try { name = Path.GetFileName(path); } catch { return ""; }
+      try
+      {
+        string dir = Path.GetDirectoryName(Path.GetFullPath(hostFile)) ?? "";
+        if (dir.Length > 0)
+        {
+          string p = Path.Combine(dir, path);
+          if (File.Exists(p)) return Path.GetFullPath(p);
+          p = Path.Combine(dir, name);
+          if (File.Exists(p)) return Path.GetFullPath(p);
+        }
+      }
+      catch { }
+      foreach (string d in HostApp.ExtraXRefDirs)
+      {
+        if (string.IsNullOrEmpty(d)) continue;
+        try
+        {
+          string p = Path.Combine(d, name);
+          if (File.Exists(p)) return Path.GetFullPath(p);
+        }
+        catch { }
+      }
+      return "";
+    }
+
+    // 把一个外部参照副本里的“按主图文件名分段”字段改为静态文字。
+    static bool PatchDieselFilenameFields(string xrefFile, string[] nameParts)
+    {
+      bool changed = false;
+      using (Database db = new Database(false, false))
+      {
+        db.ReadDwgFile(xrefFile, FileOpenMode.OpenForReadAndWriteNoShare, false, "");
+        HostApplicationServices.WorkingDatabase = db;
+        using (BlockTable bt = (BlockTable)db.BlockTableId.GetObject(OpenMode.ForRead))
+        {
+          foreach (ObjectId btrId in bt)
+          {
+            using (BlockTableRecord btr = (BlockTableRecord)btrId.GetObject(OpenMode.ForRead))
+            {
+              foreach (ObjectId id in btr)
+              {
+                try
+                {
+                  using (DBObject obj = id.GetObject(OpenMode.ForWrite))
+                  {
+                    if (!obj.HasFields) continue;
+                    ObjectId fid = obj.GetField();
+                    if (fid.IsNull) continue;
+                    string code;
+                    using (Field f = (Field)fid.GetObject(OpenMode.ForRead)) code = f.GetFieldCode();
+                    if (string.IsNullOrEmpty(code)) continue;
+                    if (code.IndexOf("\\AcDiesel", StringComparison.OrdinalIgnoreCase) < 0
+                        || code.IndexOf("getvar,dwgname", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    Match m = Regex.Match(code, @"\$\(index\s*,\s*(\d+)\s*,", RegexOptions.IgnoreCase);
+                    if (!m.Success) continue;
+                    int idx;
+                    if (!int.TryParse(m.Groups[1].Value, out idx) || idx < 0 || idx >= nameParts.Length) continue;
+
+                    int start = code.IndexOf("\\AcDiesel", StringComparison.OrdinalIgnoreCase);
+                    int end = code.LastIndexOf(')');
+                    int brace = code.LastIndexOf('}');
+                    string prefix = code.Substring(0, start);
+                    string suffix = (brace > end && end >= 0) ? code.Substring(end + 1, brace - end - 1) : "";
+                    string value = nameParts[idx];
+
+                    MText mt = obj as MText;
+                    if (mt != null)
+                    {
+                      try { obj.RemoveField(); } catch { }
+                      mt.Contents = prefix + ToMTextUnicode(value) + suffix;
+                      changed = true;
+                      continue;
+                    }
+                    DBText txt = obj as DBText;
+                    if (txt != null)
+                    {
+                      try { obj.RemoveField(); } catch { }
+                      txt.TextString = value;
+                      changed = true;
+                    }
+                  }
+                }
+                catch (System.Exception ex)
+                {
+                  Console.Error.WriteLine("WARN: 图框字段处理失败: " + ex.Message);
+                }
+              }
+            }
+          }
+        }
+        if (changed) db.SaveAs(xrefFile, DwgVersion.AC1024);
+      }
+      return changed;
+    }
+
+    // 返回真正用于出图的图纸路径。若没有需要修正的字段就返回原路径；
+    // 否则复制主图及其外部参照到临时目录，改副本上的字段后返回副本路径。
+    static string PreparePlotInput(string input, string outputPath, out string tempDir)
+    {
+      tempDir = "";
+      if (input.ToUpperInvariant().EndsWith(".DXF")) return input;
+      var xrefs = new List<KeyValuePair<string, string>>(); // 块名 -> 解析后的完整路径
+      try
+      {
+        using (Database db = new Database(false, false))
+        {
+          db.ReadDwgFile(input, FileOpenMode.OpenForReadAndAllShare, false, "");
+          using (BlockTable bt = (BlockTable)db.BlockTableId.GetObject(OpenMode.ForRead))
+          {
+            foreach (ObjectId btrId in bt)
+            {
+              using (BlockTableRecord btr = (BlockTableRecord)btrId.GetObject(OpenMode.ForRead))
+              {
+                if (!btr.IsFromExternalReference) continue;
+                string src = ResolveXrefFullPath(btr.PathName, db, input);
+                if (src.Length == 0) continue;
+                xrefs.Add(new KeyValuePair<string, string>(btr.Name, src));
+              }
+            }
+          }
+        }
+      }
+      catch (System.Exception ex)
+      {
+        Console.Error.WriteLine("WARN: 扫描外部参照字段失败: " + ex.Message);
+        return input;
+      }
+      if (xrefs.Count == 0) return input;
+
+      string dir = "";
+      try
+      {
+        string[] nameParts = Path.GetFileNameWithoutExtension(input).Split(',');
+        dir = Path.Combine(ResolvePdfTempDir(outputPath), "dwgbp-fields-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool changed = false;
+        foreach (KeyValuePair<string, string> x in xrefs)
+        {
+          if (map.ContainsKey(x.Key)) continue;
+          string dst = Path.Combine(dir, Path.GetFileName(x.Value));
+          File.Copy(x.Value, dst, true);
+          map[x.Key] = dst;
+          if (PatchDieselFilenameFields(dst, nameParts)) changed = true;
+        }
+        if (!changed)
+        {
+          CleanupPlotInput(dir);
+          return input;
+        }
+
+        string hostCopy = Path.Combine(dir, Path.GetFileName(input));
+        File.Copy(input, hostCopy, true);
+        using (Database db = new Database(false, false))
+        {
+          db.ReadDwgFile(hostCopy, FileOpenMode.OpenForReadAndWriteNoShare, false, "");
+          using (BlockTable bt = (BlockTable)db.BlockTableId.GetObject(OpenMode.ForRead))
+          {
+            foreach (ObjectId btrId in bt)
+            {
+              using (BlockTableRecord btr = (BlockTableRecord)btrId.GetObject(OpenMode.ForWrite))
+              {
+                if (!btr.IsFromExternalReference) continue;
+                string dst;
+                if (map.TryGetValue(btr.Name, out dst)) btr.PathName = dst;
+              }
+            }
+          }
+          db.SaveAs(hostCopy, DwgVersion.AC1024);
+        }
+        Console.Error.WriteLine("INFO: 已按主图文件名修正图框字段");
+        tempDir = dir;
+        return hostCopy;
+      }
+      catch (System.Exception ex)
+      {
+        Console.Error.WriteLine("WARN: 图框字段预处理失败，改用原图: " + ex.Message);
+        CleanupPlotInput(dir);
+        return input;
+      }
+    }
+
+    static void CleanupPlotInput(string tempDir)
+    {
+      if (string.IsNullOrEmpty(tempDir)) return;
+      try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+    }
+
     // 将一批打印任务逐个导出为临时 PDF，返回临时文件路径列表
     static List<string> ExportJobsToTemps(Database database, List<PlotJob> jobs,
-        string title, string author, bool layers, bool embedTtf, double overrideW, double overrideH, PlotExtras ex)
+        string title, string author, bool layers, bool embedTtf, double overrideW, double overrideH, PlotExtras ex,
+        string outputPath)
     {
       var temps = new List<string>();
-      string tmpDir = Path.GetTempPath();
+      string tmpDir = ResolvePdfTempDir(outputPath);
       int pageNo = 0;
       foreach (PlotJob job in jobs)
       {
@@ -1506,7 +1757,7 @@ namespace ODADrawingTools
         if (useW <= 0) useW = 210.0;
         if (useH <= 0) useH = 297.0;
         pageNo++;
-        // 机器可读: 页序 + 打印窗口，供界面/自检核对多图框排序
+        // 机器可读: 页序 + 打印窗口，供界面/脚本核对多图框排序
         Console.Error.WriteLine("PAGE: " + pageNo + "/" + jobs.Count + " " + job.LayoutName +
             (job.Window.HasValue
               ? " (" + job.Window.Value.MinPoint.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "," +
@@ -1759,8 +2010,10 @@ namespace ODADrawingTools
                     && num > 0 && den > 0) ok = true;
           else if (ci < 0 && double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out den) && den > 0)
           { num = 1; ok = true; }
+          // 空或 0 都表示自动计算（按图框），这里静默忽略 0，不当成无效参数
+          bool isZero = double.TryParse(s.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double zero) && zero == 0;
           if (ok) { pex.scaleNum = num; pex.scaleDen = den; pex.hasScale = true; }
-          else Console.Error.WriteLine("WARN: 无效的 --scale 参数: " + s + " (应为 N:D，如 1:100)");
+          else if (!isZero) Console.Error.WriteLine("WARN: 无效的 --scale 参数: " + s + " (应为 N:D，如 1:100)");
         }
         else if (a == "--scale-lineweights") pex.scaleLineweights = true;  // 缩放线宽
         else if (a == "--no-lineweights") pex.plotLineweights = false;     // 关闭打印对象线宽
@@ -1921,13 +2174,15 @@ namespace ODADrawingTools
       string input = pos[0], output = pos[1];
       if (!File.Exists(input)) { Console.Error.WriteLine("ERROR: 输入文件不存在: " + input); return 1; }
       ctb = ResolveCtb(ctb, mono);
+      string fieldTempDir = "";
       try
       {
         Services dd = InitRuntime();
+        string plotInput = PreparePlotInput(input, output, out fieldTempDir);
         using (Database database = new Database(false, false))
         {
-          if (input.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(input, "");
-          else database.ReadDwgFile(input, FileOpenMode.OpenForReadAndAllShare, false, "");
+          if (plotInput.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(plotInput, "");
+          else database.ReadDwgFile(plotInput, FileOpenMode.OpenForReadAndAllShare, false, "");
           HostApplicationServices.WorkingDatabase = database;
           ApplyNonPlotLayersOff(database);
           FixEmptyTextStyles(database);
@@ -1940,6 +2195,7 @@ namespace ODADrawingTools
             Console.Error.WriteLine("ERROR: 外部参照文件未找到: " + string.Join("、", missingXRefs.ToArray()) +
                 "。请把参照 DWG 与主图一起添加/拖入，否则图框会变成占位文字。");
             try { File.Delete(output); } catch { }   // 别让上次成功的 PDF 冒充本次结果
+            CleanupPlotInput(fieldTempDir);
             Environment.Exit(1);                      // 参照缺失时 ODA 的 Database.Dispose 可能抛异常
             return 1;
           }
@@ -1947,23 +2203,26 @@ namespace ODADrawingTools
           {
             Console.Error.WriteLine("ERROR: 未找到可打印内容 (参照: " + (refer.Length == 0 ? "<整图>" : refer) + ", 空间: " + space + ")");
             try { File.Delete(output); } catch { }
+            CleanupPlotInput(fieldTempDir);
             Environment.Exit(1);
             return 1;
           }
           Console.Error.WriteLine("STEP: 生成 " + jobs.Count + " 页...");
-          List<string> temps = ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex);
+          List<string> temps = ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex, output);
           if (temps.Count == 1) File.Copy(temps[0], output, true);
           else MergePdfs(temps, output);
           foreach (var t in temps) { try { File.Delete(t); } catch { } }
           // 机器可读: 实际生成的页数（按参照图框分页时 = 命中的图框个数），供界面显示
           Console.WriteLine("PAGES: " + temps.Count);
         }
+        CleanupPlotInput(fieldTempDir);
         dd.Dispose();
         Console.WriteLine("OK: " + output);
         Environment.Exit(0);
       }
       catch (System.Exception ex)
       {
+        CleanupPlotInput(fieldTempDir);
         Console.Error.WriteLine("ERROR: " + ex.Message);
         Console.Error.WriteLine("STACK: " + ex.StackTrace);
         Environment.Exit(1);
@@ -1994,13 +2253,15 @@ namespace ODADrawingTools
           if (!File.Exists(input)) { Console.Error.WriteLine("WARN: 跳过不存在的文件: " + input); continue; }
           string baseName = Path.GetFileNameWithoutExtension(input);
           string outPdf = Path.Combine(outDir, baseName + ".pdf");
+          string fieldTempDir = "";
           try
           {
             Console.Error.WriteLine("STEP: 处理 " + input);
+            string plotInput = PreparePlotInput(input, outPdf, out fieldTempDir);
             using (Database database = new Database(false, false))
             {
-              if (input.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(input, "");
-              else database.ReadDwgFile(input, FileOpenMode.OpenForReadAndAllShare, false, "");
+              if (plotInput.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(plotInput, "");
+              else database.ReadDwgFile(plotInput, FileOpenMode.OpenForReadAndAllShare, false, "");
               HostApplicationServices.WorkingDatabase = database;
               ApplyNonPlotLayersOff(database);
               FixEmptyTextStyles(database);
@@ -2015,7 +2276,7 @@ namespace ODADrawingTools
                 continue;
               }
               if (jobs.Count == 0) { Console.Error.WriteLine("WARN: " + input + " 无匹配打印内容，跳过"); continue; }
-              List<string> temps = ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex);
+              List<string> temps = ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex, outPdf);
               if (temps.Count == 1) File.Copy(temps[0], outPdf, true);
               else MergePdfs(temps, outPdf);
               foreach (var t in temps) { try { File.Delete(t); } catch { } }
@@ -2027,6 +2288,7 @@ namespace ODADrawingTools
           {
             Console.Error.WriteLine("FAIL: " + input + " -> " + ex.Message);
           }
+          finally { CleanupPlotInput(fieldTempDir); }
         }
         dd.Dispose();
         Console.Error.WriteLine("STEP: 完成 " + okCount + "/" + inputs.Count);
@@ -2062,13 +2324,15 @@ namespace ODADrawingTools
         foreach (string input in inputs)
         {
           if (!File.Exists(input)) { Console.Error.WriteLine("WARN: 跳过不存在的文件: " + input); continue; }
+          string fieldTempDir = "";
           try
           {
             Console.Error.WriteLine("STEP: 处理 " + input);
+            string plotInput = PreparePlotInput(input, output, out fieldTempDir);
             using (Database database = new Database(false, false))
             {
-              if (input.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(input, "");
-              else database.ReadDwgFile(input, FileOpenMode.OpenForReadAndAllShare, false, "");
+              if (plotInput.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(plotInput, "");
+              else database.ReadDwgFile(plotInput, FileOpenMode.OpenForReadAndAllShare, false, "");
               HostApplicationServices.WorkingDatabase = database;
               ApplyNonPlotLayersOff(database);
               FixEmptyTextStyles(database);
@@ -2083,7 +2347,7 @@ namespace ODADrawingTools
                 continue;
               }
               if (jobs.Count == 0) { Console.Error.WriteLine("WARN: " + input + " 无匹配打印内容，跳过"); continue; }
-              allTemps.AddRange(ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex));
+              allTemps.AddRange(ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex, output));
               okCount++;
             }
           }
@@ -2091,6 +2355,7 @@ namespace ODADrawingTools
           {
             Console.Error.WriteLine("FAIL: " + input + " -> " + ex.Message);
           }
+          finally { CleanupPlotInput(fieldTempDir); }
         }
         if (allTemps.Count == 0) { Console.Error.WriteLine("ERROR: 未生成任何打印页"); dd.Dispose(); return 1; }
         MergePdfs(allTemps, output);

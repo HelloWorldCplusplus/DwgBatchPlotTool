@@ -6,8 +6,8 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -45,7 +45,7 @@ namespace DwgBatchPlotTool
     /// </summary>
     internal sealed class HtmlHost
     {
-        private readonly HttpListener _listener = new HttpListener();
+        private readonly LocalHttpListener _listener = new LocalHttpListener();
         private readonly string _token = Guid.NewGuid().ToString("N");
         private readonly HostState _state = new HostState();
         private readonly RefScanner _refs = new RefScanner();
@@ -57,6 +57,9 @@ namespace DwgBatchPlotTool
         // 把这些目录传给 ODA 做外部参照搜索, 不用浏览器拿绝对路径。
         private readonly HashSet<string> _knownDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly string _sysTheme;   // 系统深浅色 (settings.ini 没写主题时用它)
+        // 原生拖放直接用真实路径, 平时不会创建 dwgbp-drop。
+        // 只有旧 HTML 界面的 upload 接口被真正调用时才惰性探测临时目录。
+        private string _dropRoot;
 
         private CancellationTokenSource _cts;
         private DateTime _lastPing = DateTime.UtcNow;
@@ -69,7 +72,7 @@ namespace DwgBatchPlotTool
         public HtmlHost()
         {
             _json.MaxJsonLength = 32 * 1024 * 1024;
-            // DWGBP_SETTINGS 可把设置文件指到别处 (自检用临时文件, 不动用户的 settings.ini)
+            // DWGBP_SETTINGS 可把设置文件指到别处 (脚本可用临时文件, 不动用户的 settings.ini)
             string sfile = Environment.GetEnvironmentVariable("DWGBP_SETTINGS");
             if (string.IsNullOrEmpty(sfile))
             {
@@ -88,6 +91,38 @@ namespace DwgBatchPlotTool
             _sysTheme = SystemIsDark() ? "dark" : "light";
             _refs.Error += delegate(string path, string err) { Log("参照名识别失败: " + path + " — " + err); };
             ApplyFontsDir(CurrentOptions());
+        }
+
+        private string DropRoot { get { return _dropRoot ?? (_dropRoot = PickDropRoot()); } }
+
+        /// <summary>
+        /// 选一个真正能写的临时根目录。某些机器的系统 Temp 被安全软件/权限策略锁住,
+        /// 拖拽上传就会报"访问被拒绝"; 这里按 程序目录 → 用户数据目录 → 系统 Temp 依次探测。
+        /// 放在程序目录也符合"整个 bin\ 拷走就能跑"的设计。
+        /// </summary>
+        private static string PickDropRoot()
+        {
+            string[] bases =
+            {
+                AppDomain.CurrentDomain.BaseDirectory,
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Path.GetTempPath()
+            };
+            foreach (string b in bases)
+            {
+                if (string.IsNullOrEmpty(b)) continue;
+                try
+                {
+                    string dir = Path.Combine(b, "dwgbp-drop");
+                    Directory.CreateDirectory(dir);
+                    string probe = Path.Combine(dir, ".write-test-" + Guid.NewGuid().ToString("N"));
+                    File.WriteAllBytes(probe, new byte[0]);
+                    File.Delete(probe);
+                    return dir;
+                }
+                catch { }
+            }
+            return Path.Combine(Path.GetTempPath(), "dwgbp-drop");
         }
 
         // 字体目录: 决定引擎去哪里找非系统字体(方正/华文/THFont 等)
@@ -115,7 +150,7 @@ namespace DwgBatchPlotTool
                     url = prefix + "index.html";
                     break;
                 }
-                catch (HttpListenerException) { /* 端口被占, 换下一个 */ }
+                catch (LocalHttpException) { /* 端口被占, 换下一个 */ }
                 catch (Exception) { break; }
             }
             if (url == null) return false;
@@ -125,31 +160,9 @@ namespace DwgBatchPlotTool
             return true;
         }
 
-        /// <summary>打开界面: 优先用 Edge/Chrome 的 app 窗口 (无地址栏, 最像原生程序)。</summary>
+        /// <summary>打开界面: 用系统默认浏览器。</summary>
         public bool OpenBrowser(string url)
         {
-            string[] candidates =
-            {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "Edge", "Application", "msedge.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "Edge", "Application", "msedge.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application", "chrome.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Google", "Chrome", "Application", "chrome.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "Application", "chrome.exe"),
-            };
-            foreach (var exe in candidates)
-            {
-                if (!File.Exists(exe)) continue;
-                try
-                {
-                    var psi = new ProcessStartInfo(exe);
-                    psi.Arguments = "--app=\"" + url + "\" --window-size=1400,900 --new-window";
-                    psi.UseShellExecute = false;
-                    Process.Start(psi);
-                    return true;
-                }
-                catch { /* 试下一个 */ }
-            }
             try
             {
                 Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
@@ -170,13 +183,14 @@ namespace DwgBatchPlotTool
             _exit.Set();
         }
 
-        /// <summary>页面定时 ping; 长时间没人理 (浏览器被强杀) 就自动退出。</summary>
+        /// <summary>页面定时 ping; 长时间没人理 (浏览器被强杀) 就自动退出。原生窗口模式不启用。</summary>
         private void WatchIdle()
         {
             while (true)
             {
                 Thread.Sleep(500);
                 if (_exit.WaitOne(0)) return;
+                if (!AutoQuitWhenClientLost) continue;
                 bool bye = _byeAt != DateTime.MinValue && (DateTime.UtcNow - _byeAt).TotalSeconds > 3;
                 if (bye || (DateTime.UtcNow - _lastPing).TotalMinutes > 10) { Quit(); return; }
             }
@@ -186,7 +200,7 @@ namespace DwgBatchPlotTool
 
         private void OnContext(IAsyncResult ar)
         {
-            HttpListenerContext ctx = null;
+            LocalHttpContext ctx = null;
             try
             {
                 ctx = _listener.EndGetContext(ar);
@@ -196,7 +210,7 @@ namespace DwgBatchPlotTool
             try { _listener.BeginGetContext(OnContext, null); } catch { }
         }
 
-        private void Handle(HttpListenerContext ctx)
+        private void Handle(LocalHttpContext ctx)
         {
             try
             {
@@ -210,6 +224,7 @@ namespace DwgBatchPlotTool
                 if (rel == "style.css") { Send(ctx, "text/css; charset=utf-8", Asset("style.css")); return; }
                 if (rel == "icon.svg") { Send(ctx, "image/svg+xml", Asset("icon.svg")); return; }
                 if (rel == "help.html") { Send(ctx, "text/html; charset=utf-8", Asset("help.html").Replace("__VERSION__", Version)); return; }
+                if (rel == "help-page.html") { Send(ctx, "text/html; charset=utf-8", HelpPage()); return; }
                 if (rel.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) { byte[] img = AssetBytes(rel); if (img != null) { SendBytes(ctx, "image/png", img); return; } }
                 if (!rel.StartsWith("api/", StringComparison.Ordinal)) { Fail(ctx, 404, "not found"); return; }
 
@@ -254,26 +269,26 @@ namespace DwgBatchPlotTool
             }
         }
 
-        private static void Fail(HttpListenerContext ctx, int code, string msg)
+        private static void Fail(LocalHttpContext ctx, int code, string msg)
         {
             ctx.Response.StatusCode = code;
             Send(ctx, "text/plain; charset=utf-8", msg);
         }
 
-        private static void Send(HttpListenerContext ctx, string contentType, string body)
+        private static void Send(LocalHttpContext ctx, string contentType, string body)
         {
             SendBytes(ctx, contentType, Encoding.UTF8.GetBytes(body ?? ""));
         }
 
-        private static void SendBytes(HttpListenerContext ctx, string contentType, byte[] data)
+        private static void SendBytes(LocalHttpContext ctx, string contentType, byte[] data)
         {
             ctx.Response.ContentType = contentType;
             ctx.Response.ContentLength64 = data.Length;
             ctx.Response.OutputStream.Write(data, 0, data.Length);
-            ctx.Response.OutputStream.Close();
+            ctx.Response.Close();
         }
 
-        private Dictionary<string, object> ReadJson(HttpListenerContext ctx)
+        private Dictionary<string, object> ReadJson(LocalHttpContext ctx)
         {
             try
             {
@@ -292,7 +307,7 @@ namespace DwgBatchPlotTool
 
         // ------------------------------------------------------------ 状态
 
-        private void GetState(HttpListenerContext ctx)
+        private void GetState(LocalHttpContext ctx)
         {
             var d = new Dictionary<string, object>();
             lock (_state.Sync)
@@ -418,10 +433,9 @@ namespace DwgBatchPlotTool
             if (newDir)
             {
                 // 拖拽的临时目录只对本次会话有用, 不写进设置长期积累
-                string dropRoot = Path.Combine(Path.GetTempPath(), "dwgbp-drop");
                 lock (_knownDirs)
                     _settings.Set("xrefDirs", string.Join(";", _knownDirs
-                        .Where(d => !d.StartsWith(dropRoot, StringComparison.OrdinalIgnoreCase)).ToArray()));
+                        .Where(d => _dropRoot == null || !d.StartsWith(_dropRoot, StringComparison.OrdinalIgnoreCase)).ToArray()));
                 _settings.Save();
             }
 
@@ -459,15 +473,15 @@ namespace DwgBatchPlotTool
         /// 接收拖进界面的文件。浏览器不给真实路径，只能把内容传上来落到临时目录,
         /// 之后前端按「添加文件夹」收集一次, 子目录结构就由临时目录里的相对层级还原。
         /// </summary>
-        private void Upload(HttpListenerContext ctx)
+        private void Upload(LocalHttpContext ctx)
         {
-            // 名字走请求头 (UTF-8 百分号编码), 走 query 会被 HttpListener 按系统代码页解错中文
+            // 名字走请求头 (UTF-8 百分号编码), 走 query 会被按系统代码页解错中文
             string raw = ctx.Request.Headers["X-Name"];
             string name = string.IsNullOrEmpty(raw) ? null : Uri.UnescapeDataString(raw);
             byte[] data = ReadAllBytes(ctx.Request.InputStream);
             string rel = SafeRelName(name);
             if (!IsDrawing(rel)) throw new Exception("只接受 dwg / dxf: " + name);
-            string root = Path.Combine(Path.GetTempPath(), "dwgbp-drop", _token);
+            string root = Path.Combine(DropRoot, _token);
             string full = Path.Combine(root, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(full));
             File.WriteAllBytes(full, data);
@@ -593,7 +607,7 @@ namespace DwgBatchPlotTool
                 string raw = Str(c, "scale", "", true).Trim();
                 scale = PlotOptions.NormalizeScale(raw);
                 if (scale == null)
-                    throw new ArgumentException("比例格式不对: \"" + raw + "\" (应为 1:100；只写分母如 100 也可以；留空 = 用全局比例)");
+                    throw new ArgumentException("比例格式不对: \"" + raw + "\" (应为 1:100；只写分母如 100 也可以；留空 = 随全局比例)");
             }
             bool? on = c.ContainsKey("checked") ? (bool?)Bool(c, "checked", true) : null;
             bool clear = c.ContainsKey("clearOverrides") && Bool(c, "clearOverrides", false);
@@ -785,6 +799,15 @@ namespace DwgBatchPlotTool
             return (t == "dark" || t == "light") ? t : _sysTheme;
         }
 
+        /// <summary>给原生界面初始化用：构造控件前就要知道深浅色，不能等状态轮询回填。</summary>
+        public string UiTheme { get { return Theme(); } }
+
+        /// <summary>
+        /// 只有浏览器界面需要「页面掉线 / 关窗后自动退出」；原生窗口关闭时会显式调用 api/quit，
+        /// 不能因为 10 分钟没收到页面 ping 就把窗口关掉。
+        /// </summary>
+        public bool AutoQuitWhenClientLost { get; set; }
+
         private static bool SystemIsDark()
         {
             try
@@ -953,7 +976,10 @@ namespace DwgBatchPlotTool
             string dir = Str(body, "dir", "").Trim();
             if (dir.Length == 0) return;
             try { Directory.CreateDirectory(dir); } catch { }
-            try { Process.Start("explorer.exe", "\"" + dir + "\""); } catch { }
+            // 别直接 Process.Start("explorer.exe", path): 部分机器上子进程会继承异常环境,
+            // 弹 "explorer.exe - Application Error 0xc0000142"。走 STA 线程的 ShellExecute。
+            Exception ex = _dialogs.OpenFolder(dir);
+            if (ex != null) throw new Exception("无法打开输出目录: " + ex.Message);
         }
 
         /// <summary>打开输出文件 (列表里点输出列的路径)。</summary>
@@ -962,10 +988,24 @@ namespace DwgBatchPlotTool
             string path = Str(body, "path", "").Trim();
             if (path.Length == 0) throw new Exception("没有指定文件");
             if (!File.Exists(path)) throw new Exception("文件不存在: " + path);
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            Exception ex = ShellOpen.Open(path);
+            if (ex != null) throw new Exception("无法打开文件: " + ex.Message);
         }
 
         // ------------------------------------------------------------ 静态资源 (嵌入 exe)
+
+        /// <summary>
+        /// 独立帮助页: 原生界面的「帮助」按钮打开它。
+        /// 旧 HTML 界面的帮助弹窗仍直接拉 help.html 片段, 两者共用同一份正文。
+        /// </summary>
+        private string HelpPage()
+        {
+            string body = Asset("help.html").Replace("__VERSION__", Version);
+            return Asset("help-page.html")
+                .Replace("__THEME__", Theme())
+                .Replace("__VERSION__", Version)
+                .Replace("__HELP__", body);
+        }
 
         /// <summary>程序版本，取自 csproj 的 &lt;Version&gt;（如 1.0.1）。</summary>
         internal static string Version
@@ -1000,6 +1040,184 @@ namespace DwgBatchPlotTool
                 }
             }
             return new byte[0];
+        }
+    }
+
+    /// <summary>
+    /// 打开目录/文件。
+    /// 关键: 本进程自己 CreateProcess(explorer.exe) 在部分机器上会 0xC0000142, 所以优先
+    /// 「借已在运行的资源管理器的令牌」去开窗口, 这条路对管理员运行的程序同样有效。
+    /// </summary>
+    internal static class ShellOpen
+    {
+        // ---------------- shell32 ----------------
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr ILCreateFromPath(string pszPath);
+
+        [DllImport("shell32.dll")]
+        private static extern void ILFree(IntPtr pidl);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SHELLEXECUTEINFO
+        {
+            public int cbSize;
+            public uint fMask;
+            public IntPtr hwnd;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpVerb;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpFile;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpParameters;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpDirectory;
+            public int nShow;
+            public IntPtr hInstApp;
+            public IntPtr lpIDList;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpClass;
+            public IntPtr hkeyClass;
+            public uint dwHotKey;
+            public IntPtr hIcon;
+            public IntPtr hProcess;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool ShellExecuteEx(ref SHELLEXECUTEINFO info);
+
+        // ---------------- user32: 判断窗口有没有真的开出来 ----------------
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder text, int max);
+
+        private const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
+        private const uint SEE_MASK_FLAG_NO_UI = 0x00000400;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr h);
+
+        /// <summary>目标目录的资源管理器窗口是否已经出现。</summary>
+        private static bool FolderWindowShown(string dir, int ms)
+        {
+            string name = Path.GetFileName(dir.TrimEnd('\\', '/'));
+            for (int i = 0; i <= Math.Max(0, ms) / 100; i++)
+            {
+                bool found = false;
+                EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    var cls = new StringBuilder(64);
+                    if (GetClassName(h, cls, 64) == 0 || cls.ToString() != "CabinetWClass") return true;
+                    var title = new StringBuilder(512);
+                    if (GetWindowText(h, title, 512) == 0) return true;
+                    string t = title.ToString();
+                    if (t.IndexOf(dir, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        (name.Length > 0 && t.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0))
+                    { found = true; return false; }
+                    return true;
+                }, IntPtr.Zero);
+                if (found) return true;
+                if (i * 100 >= ms) break;
+                Thread.Sleep(100);
+            }
+            return false;
+        }
+
+        /// <summary>ShellExecuteEx(带 NO_UI, 失败也不弹系统框)。</summary>
+        private static bool ShellExecuteNoUi(string file, string verb)
+        {
+            var sei = new SHELLEXECUTEINFO();
+            sei.cbSize = Marshal.SizeOf(typeof(SHELLEXECUTEINFO));
+            sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = verb;
+            sei.lpFile = file;
+            sei.nShow = 1;
+            if (!ShellExecuteEx(ref sei))
+            {
+                if (sei.hProcess != IntPtr.Zero) CloseHandle(sei.hProcess);
+                return false;
+            }
+            if (sei.hProcess != IntPtr.Zero) CloseHandle(sei.hProcess);
+            return true;
+        }
+
+        /// <summary>在资源管理器里打开一个目录(带超时, 绝不卡住界面)。</summary>
+        public static Exception OpenFolder(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return new Exception("没有指定目录");
+            dir = dir.Trim();
+            if (dir.Length > 3) dir = dir.TrimEnd('\\', '/');
+            if (!Directory.Exists(dir)) return new Exception("目录不存在: " + dir);
+            if (FolderWindowShown(dir, 0)) return null;   // 已经开着, 不再重复开
+
+            Exception error = null;
+            Thread th = new Thread(new ThreadStart(delegate { error = OpenFolderCore(dir); }));
+            th.IsBackground = true;
+            th.SetApartmentState(ApartmentState.STA);
+            th.Start();
+            if (!th.Join(8000)) error = new Exception("打开目录超时(资源管理器无响应)");
+            if (error == null) return null;
+            return ClipboardFallback(dir, error.Message);
+        }
+
+        /// <summary>依次尝试各种"让资源管理器打开目录"的通道, 全部失败返回带诊断信息的异常。</summary>
+        private static Exception OpenFolderCore(string dir)
+        {
+            var errs = new List<string>();
+
+            // 进程内 shell API: 由已在运行的资源管理器处理, 不创建 explorer.exe 子进程
+            try
+            {
+                int hr = -1;
+                IntPtr pidl = ILCreateFromPath(dir);
+                if (pidl != IntPtr.Zero)
+                {
+                    try { hr = SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0); }
+                    finally { ILFree(pidl); }
+                }
+                if (FolderWindowShown(dir, 1500)) return null;
+                errs.Add("ShellAPI hr=0x" + hr.ToString("X8"));
+            }
+            catch (Exception ex) { errs.Add("ShellAPI " + ex.Message); }
+
+            // 不再调用 ShellExecuteEx 打开目录: 它会拉起 explorer.exe 子进程, 在本机直接 0xC0000142
+            return new Exception("打开目录失败(" + string.Join("; ", errs.ToArray()) + ")");
+        }
+
+        /// <summary>用默认程序打开文件。</summary>
+        public static Exception Open(string path)
+        {
+            try { if (ShellExecuteNoUi(path, "open")) return null; }
+            catch { }
+
+            // 兜底: 打开所在目录
+            try
+            {
+                string parent = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(parent) && OpenFolder(parent) == null) return null;
+            }
+            catch { }
+
+            return ClipboardFallback(path, null);
+        }
+
+        /// <summary>复制路径兜底，保证用户点一下总有可见结果。</summary>
+        private static Exception ClipboardFallback(string path, string reason)
+        {
+            string why = string.IsNullOrEmpty(reason) ? "资源管理器没有响应" : reason;
+            try
+            {
+                Clipboard.SetText(path);
+                return new Exception(why + "，路径已复制到剪贴板: " + path);
+            }
+            catch { }
+            return new Exception(why + ": " + path);
         }
     }
 
@@ -1106,6 +1324,19 @@ namespace DwgBatchPlotTool
                 using (var dlg = new OpenFileDialog { Filter = "打印样式表 (*.ctb;*.stb)|*.ctb;*.stb|CTB (*.ctb)|*.ctb|STB (*.stb)|*.stb|所有文件 (*.*)|*.*" })
                     return dlg.ShowDialog(_owner) == DialogResult.OK ? dlg.FileName : null;
             }) as string;
+        }
+
+        /// <summary>在 STA 线程打开目录；后台线程(HTTP 线程)直接调用 shell 可能报"拒绝访问"。</summary>
+        public Exception OpenFolder(string dir)
+        {
+            if (_form == null) return new InvalidOperationException("对话框线程未就绪");
+            Exception error = null;
+            Invoke(delegate
+            {
+                error = ShellOpen.OpenFolder(dir);
+                return null;
+            });
+            return error;
         }
 
         public void Dispose()

@@ -13,7 +13,7 @@
   var psChoices = [];        // 打印样式下拉的公共候选项 [{name, path}] (state.plotStyles + 浏览…选入)
   var psExtra = [];          // 「浏览…」选入的候选 (后端回传前也先显示出来)
   var psSig = '';            // 候选项签名, 变了才重建下拉的 option
-  var psGlobal = '';         // 全局打印样式路径, 用于「用全局」这一项的提示
+  var psGlobal = '';         // 全局打印样式路径, 用于「随全局」这一项的提示
   var psPending = {};        // path -> {v, at}: 列表里刚选、服务端 state 还没回传的值 (防止下拉回弹)
   var gPsPending = null;     // 全局下拉刚选、save-settings 还没回传的值
   var BROWSE = '__browse__';
@@ -24,7 +24,7 @@
   // 全局当前值还在候选里才显示文件名; 已失效时提示会回退到程序自带的默认样式
   function globalLabel() {
     var known = psGlobal && psChoices.some(function (c) { return samePath(c.path, psGlobal); });
-    return '用全局（' + (known ? baseName(psGlobal) : '默认样式') + '）';
+    return '随全局（' + (known ? baseName(psGlobal) : '默认样式') + '）';
   }
 
   // 逐文件列与全局 CTB 共用这一套下拉: 同源候选 + 同一「浏览…」+ 同一失效兜底。
@@ -310,8 +310,8 @@
         rowByPath[it.path] = tr;
         tr.innerHTML = '<td class="c1"></td><td class="c2"></td><td class="c3 num"></td>' +
           '<td class="c4"></td><td class="c5 num"></td><td class="c6 out"></td>' +
-          '<td class="c7 ref"><input class="ref-in" placeholder="用全局"></td>' +
-          '<td class="c7b scale"><input class="scale-in" placeholder="用全局"></td>' +
+          '<td class="c7 ref"><input class="ref-in" placeholder="随全局"></td>' +
+          '<td class="c7b scale"><input class="scale-in" placeholder="随全局"></td>' +
           '<td class="c7c ps"><select class="ps-in"></select></td>' +
           '<td class="c8 chk"><input type="checkbox" checked></td>' +
           '<td class="c9"><button class="row-del" title="移除此行">✕</button></td>';
@@ -609,7 +609,7 @@
       });
       return;
     }
-    psGlobal = v;                 // 立即刷新列表列「用全局（xxx）」的提示
+    psGlobal = v;                 // 立即刷新列表列「随全局（xxx）」的提示
     sel.dataset.cur = v;
     gPsPending = { v: v, at: Date.now() };
     scheduleSave();
@@ -795,15 +795,15 @@
   var CTX_FORMS = {
     plotStyle: {
       title: '统一指定打印样式', select: true,
-      hint: '留空 = 用全局打印样式；「浏览…」可选任意位置的 CTB / STB。候选项与列表里的下拉完全一样。'
+      hint: '留空 = 随全局打印样式；「浏览…」可选任意位置的 CTB / STB。候选项与列表里的下拉完全一样。'
     },
     scale: {
-      title: '统一设置比例', placeholder: '1:100 或 100，留空 = 用全局',
-      hint: '格式 1:100 或只写分母 100；留空 = 用全局比例（按图框自动算）。格式不对时一个文件都不会改。'
+      title: '统一设置比例', placeholder: '1:100 或 100，留空 = 随全局',
+      hint: '格式 1:100 或只写分母 100；留空 = 随全局比例（按图框自动算）。格式不对时一个文件都不会改。'
     },
     refName: {
-      title: '统一设置参照名', placeholder: '留空 = 用全局参照名', list: 'refList',
-      hint: '留空 = 用全局参照名；支持 * ? 通配，下拉里是已识别出来的块名 / 外部参照名。'
+      title: '统一设置参照名', placeholder: '留空 = 随全局参照名', list: 'refList',
+      hint: '留空 = 随全局参照名；支持 * ? 通配，下拉里是已识别出来的块名 / 外部参照名。'
     }
   };
 

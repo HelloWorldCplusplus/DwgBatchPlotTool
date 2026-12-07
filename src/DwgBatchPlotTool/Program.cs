@@ -1,6 +1,7 @@
 // DwgBatchPlotTool — DWG/DXF 批量转 PDF 的界面程序
 // 作者: 唐明龙 (QQ 979123550)
 using System;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 // 隐藏声明: 写进程序集元数据, 界面不显示, 但 exe 里可提取
@@ -10,9 +11,13 @@ namespace DwgBatchPlotTool
 {
     internal static class Program
     {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
         [STAThread]
         private static int Main(string[] args)
         {
+            SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -27,17 +32,23 @@ namespace DwgBatchPlotTool
 
             if (Array.IndexOf(args, "--no-browser") >= 0)
             {
-                // 无界面模式: 只把地址打印出来, 供自检/脚本使用
+                // 无界面模式: 只把地址打印出来, 供脚本使用
+                host.AutoQuitWhenClientLost = true;
+                Console.WriteLine("URL: " + url);
+                Console.Out.Flush();
+                host.WaitForExit();
+                return 0;
+            }
+
+            // 开发/文档用: 原生界面也把地址打出来, 截图脚本靠它调用接口塞样例图纸
+            if (Array.IndexOf(args, "--print-url") >= 0)
+            {
                 Console.WriteLine("URL: " + url);
                 Console.Out.Flush();
             }
-            else if (!host.OpenBrowser(url))
-            {
-                MessageBox.Show("无法自动打开浏览器，请手动访问下面的地址:\r\n\r\n" + url,
-                    "DWG/DXF 批量转 PDF", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
 
-            host.WaitForExit();
+            // 纯 WinForms 原生界面, 不打开浏览器
+            Application.Run(new MainForm(url, host.UiTheme));
             return 0;
         }
     }

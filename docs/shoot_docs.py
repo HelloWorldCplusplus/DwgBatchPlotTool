@@ -1,21 +1,23 @@
 # -*- coding: utf-8 -*-
-"""重新生成本项目文档的全部界面配图（一次启动程序，连拍三张）。
+"""重拍项目文档里的两张界面图（原生 WinForms 窗口，一次启动连拍两张）。
 
 用法:
     python docs\\shoot_docs.py [真实图纸目录(可选)]
 
 输出:
     docs\\screenshot.png                       README 首图
-    src\\DwgBatchPlotTool\\ui\\help-ui.png       帮助页「界面总览」(按控件真实位置画 1~6 编号)
-    src\\DwgBatchPlotTool\\ui\\help-ctxmenu.png  帮助页 / README 的「右键批量菜单」实拍
+    src\\DwgBatchPlotTool\\ui\\help-ui.png       帮助页「界面总览」(顶部留白 + 1~6 编号)
 
-不依赖本机有真实 DWG：不给图纸目录时，脚本会生成几份体积不同、带图框的最小 DXF
-（用 .dwg 扩展名，尾部填充到接近真实图纸的大小）作为样例，界面只显示文件名/大小，
-不出图、不解析文件内容。给了真实图纸目录就复制前 4 份 .dwg 并改成中文名。
+不依赖本机有真实 DWG：不给图纸目录时，脚本会生成几份体积不同、带闭合多段线的最小 DXF
+（用 .dwg 扩展名，尾部填充到接近真实图纸的大小）作为样例，只用于显示文件名 / 大小，
+不出图、也不解析文件内容。给了真实图纸目录就复制前 4 份 .dwg。
+依赖: Python 3 + Pillow；程序需已构建到 bin\\。
 
-编号位置取自页面元素的 boundingBox，界面列宽/布局改了以后重跑即可，不用手调坐标。
-依赖: Python 3.14 那份装了 playwright + pillow 的环境，Edge 或 Playwright Chromium。
+截图由 Win32 PrintWindow 完成，与窗口是否被别的程序挡住无关；脚本会把窗口移到左上角并
+固定成 1600×1000，保证每次重拍布局一致。界面改版后重跑即可，编号位置按客户区尺寸计算。
 """
+import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import shutil
@@ -25,42 +27,50 @@ import tempfile
 import time
 import urllib.request
 
-from playwright.sync_api import sync_playwright
 from PIL import Image, ImageDraw, ImageFont
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from watermark import stamp_png   # 重拍后把隐藏声明写回 PNG 元数据
 
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE_DIR = os.path.join(ROOT, "bin")
-EXE = os.path.join(EXE_DIR, "DwgBatchPlotTool.exe")
-UI = os.path.join(ROOT, "src", "DwgBatchPlotTool", "ui")
-SHOT_DIR = os.path.join(ROOT, "docs", "_shot")
-STAGE = os.path.join(SHOT_DIR, "图纸")
-OUT = {
-    "readme": os.path.join(ROOT, "docs", "screenshot.png"),
-    "help": os.path.join(UI, "help-ui.png"),
-    "menu": os.path.join(UI, "help-ctxmenu.png"),
-}
-SCALE = 2                       # device_scale_factor
-WIDTH = 1600                    # 比旧的 1440/1500 宽一点, 才放得下新增的「打印样式」列
-SAMPLES = [                     # (子目录, 文件名, 目标字节数)
-    ("住宅", "一层平面.dwg", 399 * 1024),
-    ("住宅", "二层平面.dwg", 748 * 1024),
-    ("办公", "立面图.dwg", 137 * 1024),
-    ("办公", "总平面.dwg", 206 * 1024),
-]
-# 一个合法的最小 DXF（图框 + 闭合多段线）；EOF 之后的填充 ODA 不会读，只用来让「大小」列好看
+EXE = os.path.join(ROOT, "bin", "DwgBatchPlotTool.exe")
+READY = os.path.join(ROOT, "docs", "screenshot.png")
+HELP = os.path.join(ROOT, "src", "DwgBatchPlotTool", "ui", "help-ui.png")
+
 MINI_DXF = (
     b"0\nSECTION\n2\nENTITIES\n"
     b"0\nLWPOLYLINE\n8\n0\n90\n5\n70\n1\n"
     b"10\n0\n20\n0\n10\n420\n20\n0\n10\n420\n20\n297\n10\n0\n20\n297\n10\n0\n20\n0\n"
     b"0\nENDSEC\n0\nEOF\n"
 )
+SAMPLES = [("住宅", "一层平面.dwg", 399 * 1024), ("住宅", "二层平面.dwg", 748 * 1024),
+           ("办公", "立面图.dwg", 137 * 1024), ("办公", "总平面.dwg", 206 * 1024)]
+PAD_TOP = 44          # 帮助图顶部留白，给 1 / 6 两个编号
+PAD_BOTTOM = 14
 
-# 编号 -> (锚点选择器, 画法)；btn = 控件上方正中，panel = 面板右上角外沿
-MARKS = [(1, "#btnStart", "btn"), (2, "#fileWrap", "panel"), (3, "#optPane", "panel"),
-         (4, "#logPane", "panel"), (5, "#statusbar", "panel"), (6, "#btnHelp", "btn")]
+user32 = ctypes.windll.user32
+gdi32 = ctypes.windll.gdi32
+
+# 截图进程也要按物理像素拿窗口坐标，否则 150% 缩放下 GetWindowRect 会被虚拟化，
+# PrintWindow 只画进逻辑尺寸的位图，右边 / 下边被裁掉。
+try:
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        user32.SetProcessDPIAware()
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG),
+                ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG),
+                ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
 
 
 def make_sample(path, size):
@@ -70,34 +80,40 @@ def make_sample(path, size):
             f.write(b"\n" + b" " * (size - len(MINI_DXF) - 1))
 
 
-def prepare_stage(real_dwg_dir):
-    shutil.rmtree(SHOT_DIR, ignore_errors=True)
+def prepare(work, real_dwg_dir=None):
+    stage = os.path.join(work, "图纸")
     real = []
     if real_dwg_dir and os.path.isdir(real_dwg_dir):
         real = [os.path.join(real_dwg_dir, f) for f in os.listdir(real_dwg_dir)
                 if f.lower().endswith(".dwg")][:len(SAMPLES)]
     for i, (sub, name, size) in enumerate(SAMPLES):
-        d = os.path.join(STAGE, sub)
+        d = os.path.join(stage, sub)
         os.makedirs(d, exist_ok=True)
         dst = os.path.join(d, name)
         if i < len(real):
             shutil.copy(real[i], dst)
         else:
             make_sample(dst, size)
+    # 统一深色，和帮助页的配色一致；设置文件放临时目录，不动用户的 settings.ini
+    with open(os.path.join(work, "settings.ini"), "w", encoding="utf-8") as f:
+        f.write("theme=dark\n")
     print("样例图纸:", len(SAMPLES), "份;", "真实" if real else "合成")
+    return stage
 
 
-def start_server(env, log_path):
-    log = open(log_path, "w+", encoding="utf-8", errors="replace")
-    # 大小写重复的代理变量会让 .NET 的 EnvironmentVariables 抛异常, 启动前一律清掉
+def start(work):
+    env = dict(os.environ, DWGBP_SETTINGS=os.path.join(work, "settings.ini"))
+    # 大小写重复的代理变量会让 .NET 抛异常, 启动前一律清掉
     for k in list(env):
         if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
             env.pop(k, None)
-    proc = subprocess.Popen([EXE, "--no-browser"], stdout=log,
-                            stderr=subprocess.STDOUT, env=env, cwd=EXE_DIR)
+    log = open(os.path.join(work, "out.txt"), "w+", encoding="utf-8", errors="replace")
+    # --print-url: 原生界面也把本机地址打出来，脚本靠它塞样例图纸
+    proc = subprocess.Popen([EXE, "--print-url"], stdout=log, stderr=subprocess.STDOUT,
+                            env=env, cwd=os.path.dirname(EXE))
     url = None
     for _ in range(120):
-        time.sleep(0.5)
+        time.sleep(0.3)
         log.flush()
         log.seek(0)
         for line in log.read().splitlines():
@@ -108,130 +124,181 @@ def start_server(env, log_path):
     if not url:
         proc.terminate()
         log.close()
-        raise SystemExit("没拿到界面 URL, 看 " + log_path)
+        raise SystemExit("没拿到界面 URL, 看 " + log.name)
     return proc, log, url
 
 
-def make_post(base):
-    def post(action, body):
-        req = urllib.request.Request(base + "api/" + action,
-                                     data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        return urllib.request.urlopen(req, timeout=30).read().decode()
-    return post
+def post(base, action, body):
+    req = urllib.request.Request(base + "api/" + action, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=30).read().decode()
 
 
-def open_page(browser, url, height, pad=False):
-    pg = browser.new_page(viewport={"width": WIDTH, "height": height},
-                          device_scale_factor=SCALE)
-    pg.goto(url, wait_until="domcontentloaded")
-    pg.wait_for_selector("#files tbody tr", timeout=20000)
-    pg.wait_for_function(
-        "n => document.querySelectorAll('#files tbody tr').length === n",
-        arg=len(SAMPLES), timeout=20000)
-    if pad:
-        pg.add_style_tag(content="body{padding-top:28px}")   # 顶栏上方留白, 编号 1 / 6 有地方画
-    time.sleep(1.6)                                          # 等参数回填、参照扫描、样式候选稳定
-    return pg
+def find_window(pid):
+    found = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(hwnd, lparam):
+        p = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value != pid:
+            return True
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        if buf.value.startswith("DWG/DXF 批量转 PDF"):
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(cb, 0)
+    return found[0] if found else None
 
 
-def draw_marks(png, boxes):
-    img = Image.open(png).convert("RGBA")
-    d = ImageDraw.Draw(img)
+def child_buttons(hwnd):
+    """控件文字 -> 屏幕坐标矩形（1 / 6 两个编号跟着按钮走）。"""
+    result = {}
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(child, lparam):
+        buf = ctypes.create_unicode_buffer(128)
+        user32.GetWindowTextW(child, buf, 128)
+        if buf.value:
+            r = wt.RECT()
+            user32.GetWindowRect(child, ctypes.byref(r))
+            result[buf.value] = (r.left, r.top, r.right, r.bottom)
+        return True
+
+    user32.EnumChildWindows(hwnd, cb, 0)
+    return result
+
+
+def capture(hwnd):
+    user32.ShowWindow(hwnd, 9)                                   # SW_RESTORE
+    user32.SetWindowPos(hwnd, 0, 0, 0, 1600, 1000, 0x0040)       # SWP_SHOWWINDOW
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.6)
+
+    wr = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(wr))
+    w, h = wr.right - wr.left, wr.bottom - wr.top
+    hdc = user32.GetWindowDC(hwnd)
+    mem = gdi32.CreateCompatibleDC(hdc)
+    bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+    gdi32.SelectObject(mem, bmp)
+    if not user32.PrintWindow(hwnd, mem, 2):                     # PW_RENDERFULLCONTENT
+        raise SystemExit("PrintWindow 失败")
+
+    bi = BITMAPINFO()
+    bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bi.bmiHeader.biWidth = w
+    bi.bmiHeader.biHeight = -h
+    bi.bmiHeader.biPlanes = 1
+    bi.bmiHeader.biBitCount = 32
+    bi.bmiHeader.biCompression = 0
+    buf = ctypes.create_string_buffer(w * h * 4)
+    gdi32.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(bi), 0)
+    img = Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).convert("RGB")
+
+    # 裁掉标题栏 / 边框，只留客户区
+    pt = wt.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    cl = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(cl))
+    img = img.crop((pt.x - wr.left, pt.y - wr.top,
+                    pt.x - wr.left + cl.right, pt.y - wr.top + cl.bottom))
+
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(hwnd, hdc)
+    return img, (pt.x, pt.y, cl.right, cl.bottom), (wr.left, wr.top)
+
+
+def marked(image, client, win, buttons):
+    """帮助页总览图：顶部留白，画 1~6 编号。"""
+    bg = image.getpixel((0, 0))
+    canvas = Image.new("RGB", (image.width, image.height + PAD_TOP + PAD_BOTTOM), bg)
+    canvas.paste(image, (0, PAD_TOP))
+    d = ImageDraw.Draw(canvas)
     try:
         font = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 26)
     except OSError:
         font = ImageFont.load_default()
+
+    cx, cy, cw, ch = client
+    wx, wy = win
+
+    def to_img(x, y):
+        return x - cx, y - cy + PAD_TOP
+
+    marks = []
+    for num, text in ((1, "开始转换"), (6, "帮助")):
+        r = buttons.get(text)
+        if r:
+            x, y = to_img((r[0] + r[2]) / 2, r[1] - 20)
+            marks.append((num, x, y))
+    marks += [
+        (2, cw - 426, 46 + PAD_TOP),       # 文件列表右上
+        (3, cw - 26, 46 + PAD_TOP),        # 参数区右上
+        (4, cw - 430, ch - 268 + PAD_TOP), # 运行日志右上
+        (5, cw - 26, ch - 18 + PAD_TOP),   # 状态栏右下
+    ]
+
     r = 19
-    for num, _, kind in MARKS:
-        box = boxes.get(num)
-        if not box:
-            continue
-        if kind == "btn":
-            cx = (box["x"] + box["width"] / 2) * SCALE
-            cy = (box["y"] - 16) * SCALE
-        else:
-            cx = (box["x"] + box["width"] - 24) * SCALE
-            cy = (box["y"] - 7) * SCALE
-        d.ellipse([cx - r, cy - r, cx + r, cy + r],
+    for num, x, y in marks:
+        x = max(r + 2, min(canvas.width - r - 2, x))
+        y = max(r + 2, min(canvas.height - r - 2, y))
+        d.ellipse([x - r, y - r, x + r, y + r],
                   fill=(45, 128, 214, 255), outline=(255, 255, 255, 220), width=2)
         w = d.textlength(str(num), font=font)
-        d.text((cx - w / 2, cy - 17), str(num), font=font, fill="white")
-    img.convert("RGB").save(png, optimize=True)
+        d.text((x - w / 2, y - 17), str(num), font=font, fill="white")
+    return canvas
+
+
+def imsize(path):
+    with Image.open(path) as im:
+        return im.size
 
 
 def main():
-    real_dwg_dir = sys.argv[1] if len(sys.argv) > 1 else None
-    # 本机同时有 HTTP_PROXY 与 http_proxy (大小写重复): .NET 会崩, urllib / 浏览器也可能被代理劫持
     for k in list(os.environ):
         if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
             os.environ.pop(k, None)
-    prepare_stage(real_dwg_dir)
+    real_dwg_dir = sys.argv[1] if len(sys.argv) > 1 else None
     work = tempfile.mkdtemp(prefix="dwgbp_docs_")
-    env = dict(os.environ, DWGBP_SETTINGS=os.path.join(work, "settings.ini"))
-    env.pop("DWGBP_ROOT", None)
-    proc, log, url = start_server(env, os.path.join(work, "out.txt"))
-    base = url.rsplit("index.html", 1)[0]
-    post = make_post(base)
-
+    stage = prepare(work, real_dwg_dir)
+    proc = log = None
     try:
-        post("save-settings", {"options": {"theme": "dark"}})   # 三张图统一深色, 和旧图一致
-        post("add", {"dir": STAGE})
+        proc, log, url = start(work)
+        base = url.rsplit("index.html", 1)[0]
+        post(base, "add", {"dir": stage})
+        time.sleep(3.0)                       # 等列表轮询、参数回填稳定
 
-        with sync_playwright() as p:
-            try:
-                browser = p.chromium.launch(channel="msedge", args=["--force-color-profile=srgb"])
-            except Exception:
-                browser = p.chromium.launch(headless=True, args=["--force-color-profile=srgb"])
+        hwnd = find_window(proc.pid)
+        if not hwnd:
+            raise SystemExit("没找到程序窗口")
+        img, client, win = capture(hwnd)
+        img.save(READY, optimize=True)
 
-            # 1) README 首图: 完整窗口
-            pg = open_page(browser, url, 900)
-            pg.screenshot(path=OUT["readme"], full_page=True)
-            pg.close()
+        buttons = child_buttons(hwnd)
+        marked(img, client, win, buttons).save(HELP, optimize=True)
 
-            # 2) 帮助页总览: 顶部留白 + 1~6 编号
-            pg = open_page(browser, url, 760, pad=True)
-            boxes = {num: pg.locator(sel).first.bounding_box() for num, sel, _ in MARKS}
-            pg.screenshot(path=OUT["help"], full_page=True)
-            pg.close()
-            draw_marks(OUT["help"], boxes)
+        # 所有裁剪 / 画编号都做完再盖水印，否则 PIL 另存会把 tEXt 丢掉
+        stamp_png(READY)
+        stamp_png(HELP)
+        print("README :", os.path.relpath(READY, ROOT), imsize(READY))
+        print("HELP   :", os.path.relpath(HELP, ROOT), imsize(HELP))
 
-            # 3) 右键批量菜单实拍: 选中两行 -> 右键 -> 裁一块「列表 + 菜单」出来
-            pg = open_page(browser, url, 900)
-            rows = pg.locator("#files tbody tr")
-            rows.nth(0).locator("td").first.click()
-            rows.nth(1).locator("td").first.click(modifiers=["Control"])
-            rows.nth(1).locator("td").first.click(button="right")
-            menu = pg.locator("#ctxMenu")
-            menu.wait_for(state="visible", timeout=5000)
-            mb = menu.bounding_box()
-            tb = pg.locator("#files").bounding_box()
-            # 从页面左上角起截: 顶栏/表头完整, 右边界到表格末尾 (11 列都进画面, 不切半列)
-            w = min(WIDTH, int(tb["x"] + tb["width"]) + 12)
-            h = min(900, max(520, int(mb["y"] + mb["height"]) + 48))
-            pg.screenshot(path=OUT["menu"], clip={"x": 0, "y": 0, "width": w, "height": h})
-            pg.close()
-            browser.close()
-
-        for key, path in OUT.items():
-            # 所有裁剪/画编号都做完了再盖水印, 否则 PIL 另存会把 tEXt 丢掉
-            stamp_png(path)
-            with Image.open(path) as im:
-                print("%-6s %-58s %s  %d bytes" % (key, os.path.relpath(path, ROOT), im.size,
-                                                   os.path.getsize(path)))
+        user32.PostMessageW(hwnd, 0x0010, 0, 0)   # WM_CLOSE
+        time.sleep(1.0)
     finally:
-        try:
-            post("quit", {})
-        except Exception:
-            pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=10)
-        except Exception:
-            pass
-        log.close()
+        if proc:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.terminate()
+        if log:
+            log.close()
         shutil.rmtree(work, ignore_errors=True)
-        shutil.rmtree(SHOT_DIR, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>使用帮助 — DWG/DXF 批量转 PDF</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  html, body { height: auto; }
+  body { overflow: auto; }
+  .help-page { max-width: 1080px; margin: 0 auto; padding: 22px 28px 56px; }
+  .help-page-head {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    padding: 4px 0 12px; margin-bottom: 4px; border-bottom: 1px solid var(--border);
+  }
+  .help-page-title { font-size: 16px; font-weight: 700; letter-spacing: .04em; }
+  .help-page-sub { font-size: 12px; color: var(--muted); }
+  .help-page .help-nav { max-height: calc(100vh - 48px); }
+  @media (max-width: 560px) {
+    .help-page { padding: 14px 12px 32px; }
+    .help-page .help-nav { position: static; max-height: none; }
+  }
+</style>
+</head>
+<body>
+<main class="help-page">
+  <header class="help-page-head">
+    <span class="help-page-title">使用帮助</span>
+    <span class="help-page-sub">DWG/DXF 批量转 PDF v__VERSION__ · 关闭本页即可返回主程序</span>
+  </header>
+  __HELP__
+</main>
+<script>
+(function () {
+  var page = document.querySelector('.help-page');
+  var doc = page && page.querySelector('.help-doc');
+  if (!doc) return;
+
+  var chapters = [];
+  Array.prototype.slice.call(doc.children).forEach(function (el) {
+    if (el.tagName === 'H2') chapters.push(el);
+  });
+  if (!chapters.length) return;
+
+  var nav = document.createElement('nav');
+  nav.className = 'help-nav';
+  nav.setAttribute('aria-label', '帮助目录');
+  var title = document.createElement('div');
+  title.className = 'help-nav-title';
+  title.textContent = '目录';
+  var links = document.createElement('div');
+  links.className = 'help-nav-links';
+  nav.appendChild(title);
+  nav.appendChild(links);
+
+  var content = document.createElement('div');
+  content.className = 'help-content';
+  var items = [];
+
+  // 目录直接按 h2 生成: 增删章节时不用手工维护链接
+  chapters.forEach(function (h, i) {
+    var id = 'help-sec-' + i;
+    h.id = id;
+    var a = document.createElement('a');
+    a.href = '#' + id;
+    a.textContent = h.textContent.trim();
+    a.title = a.textContent;
+    a.addEventListener('click', function (e) {
+      e.preventDefault();
+      var y = h.getBoundingClientRect().top + window.pageYOffset - 12;
+      window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
+      history.replaceState(null, '', '#' + id);
+      sync();
+    });
+    links.appendChild(a);
+    items.push({ a: a, h: h });
+  });
+
+  Array.prototype.slice.call(doc.childNodes).forEach(function (n) { content.appendChild(n); });
+  doc.appendChild(nav);
+  doc.appendChild(content);
+
+  var ticking = false;
+  function sync() {
+    ticking = false;
+    var active = 0;
+    if (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2) {
+      active = items.length - 1;   // 最后一节不够高、滚不到顶时也高亮它
+    } else {
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].h.getBoundingClientRect().top <= 16) active = i;
+      }
+    }
+    for (var j = 0; j < items.length; j++) {
+      var on = j === active;
+      items[j].a.className = on ? 'active' : '';
+      if (on) items[j].a.setAttribute('aria-current', 'location');
+      else items[j].a.removeAttribute('aria-current');
+    }
+  }
+
+  window.addEventListener('scroll', function () {
+    if (ticking) return;
+    ticking = true;
+    setTimeout(sync, 60);
+  }, { passive: true });
+
+  sync();
+})();
+</script>
+</body>
+</html>

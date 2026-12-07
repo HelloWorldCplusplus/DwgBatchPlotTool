@@ -22,9 +22,6 @@ output/
 __pycache__/
 *.pyc
 
-# 自检程序只在本地保留 (依赖本机样例图纸), 不随仓库发布
-tests/
-
 # 运行时生成 (与 exe 同目录, 正常在 bin/ 里; 万一放到别处也别提交)
 settings.ini
 
@@ -33,3 +30,4 @@ settings.ini
 
 # 本地工具缓存 (DSH 会话记忆等)
 .dsh/
+.workbuddy

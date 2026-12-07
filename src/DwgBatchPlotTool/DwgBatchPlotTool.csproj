@@ -12,11 +12,16 @@
     <Company>唐明龙</Company>
     <Authors>唐明龙</Authors>
     <Copyright>Copyright © 2026 唐明龙 (QQ 979123550)</Copyright>
-    <Version>1.0.5</Version>
+    <Version>1.0.6</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>..\..\bin\</OutputPath>
-    <DebugType>pdbonly</DebugType>
+    <!-- 发布构建不带 pdb / exe.config: 免安装分发只需 exe -->
+    <DebugType Condition=" '$(Configuration)' == 'Release' ">none</DebugType>
+    <DebugType Condition=" '$(Configuration)' != 'Release' ">pdbonly</DebugType>
+    <GenerateSupportedRuntime>false</GenerateSupportedRuntime>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirects>false</GenerateBindingRedirects>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <ApplicationIcon>..\..\icon.ico</ApplicationIcon>
@@ -34,6 +39,7 @@
     <EmbeddedResource Include="ui\app.js" LogicalName="DwgBatchPlotTool.ui.app.js" />
     <EmbeddedResource Include="ui\icon.svg" LogicalName="DwgBatchPlotTool.ui.icon.svg" />
     <EmbeddedResource Include="ui\help.html" LogicalName="DwgBatchPlotTool.ui.help.html" />
+    <EmbeddedResource Include="ui\help-page.html" LogicalName="DwgBatchPlotTool.ui.help-page.html" />
     <EmbeddedResource Include="ui\*.png" LogicalName="DwgBatchPlotTool.ui.%(Filename)%(Extension)" />
   </ItemGroup>
   <!-- 运行目录自包含: 把 ODA 运行库 / 字体 / 打印样式一起带上, 整个 bin\ 可直接拷到别的机器运行 -->

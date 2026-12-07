@@ -18,26 +18,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [1/3] 构建 ODA 转换引擎 ...
+echo [1/2] 构建 ODA 转换引擎 ...
 "%DOTNET%" build "src\ODADrawingTools\ODADrawingTools.csproj" -c Release --nologo -v q
 if errorlevel 1 goto :fail
 
-echo [2/3] 构建图形界面 ...
+echo [2/2] 构建图形界面 ...
 "%DOTNET%" build "src\DwgBatchPlotTool\DwgBatchPlotTool.csproj" -c Release --nologo -v q
 if errorlevel 1 goto :fail
-
-if exist "tests\Selftest\Selftest.csproj" (
-  echo [3/3] 构建自检程序 ...
-  "%DOTNET%" build "tests\Selftest\Selftest.csproj" -c Release --nologo -v q
-  if errorlevel 1 goto :fail
-) else (
-  echo [3/3] 跳过自检程序 ^(tests\Selftest 不在仓库里^) ...
-)
 
 echo.
 echo 构建完成.
 echo   主程序: %~dp0bin\DwgBatchPlotTool.exe
-echo   自检:   %~dp0tests\Selftest\bin\Selftest.exe
 exit /b 0
 
 :fail

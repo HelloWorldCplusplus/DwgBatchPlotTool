@@ -42,9 +42,6 @@ src/DwgBatchPlotTool/ui/help.html
 src/ODADrawingTools/ODADrawingTools.csproj
 src/ODADrawingTools/Program.cs
 src/ODADrawingTools/DwgDxfConverter.cs
-tests/Selftest/Program.cs
-tests/Selftest/_ctx_check.py
-tests/Selftest/_col_check.py
 """.split()
 
 PNG_FILES = """
