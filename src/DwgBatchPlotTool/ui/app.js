@@ -675,16 +675,84 @@
   // ---------- 帮助 ----------
 
   var helpLoaded = false;
+  var helpNav = [];        // {a, h}: 左侧目录项, 随正文滚动同步高亮
+
+  // 目录直接按 h2 生成: 帮助页增删章节时不用再手工维护一份链接。
+  function buildHelpNav() {
+    var body = $('helpBody');
+    var doc = body.querySelector('.help-doc');
+    if (!doc) return;
+    var nodes = Array.prototype.slice.call(doc.children);
+    var content = document.createElement('div');
+    content.className = 'help-content';
+    var nav = document.createElement('nav');
+    nav.className = 'help-nav';
+    nav.setAttribute('aria-label', '帮助目录');
+    var title = document.createElement('div');
+    title.className = 'help-nav-title';
+    title.textContent = '目录';
+    var list = document.createElement('div');
+    list.className = 'help-nav-links';
+    helpNav = [];
+    nodes.forEach(function (el) {
+      if (el.tagName === 'H2') {
+        var id = 'help-sec-' + helpNav.length;
+        el.id = id;
+        var a = document.createElement('a');
+        a.href = '#' + id;
+        a.textContent = el.textContent.trim();
+        a.title = a.textContent;
+        a.addEventListener('click', function (e) {
+          e.preventDefault();
+          var top = el.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 8;
+          body.scrollTop = Math.max(0, top);
+          syncHelpNav();
+        });
+        list.appendChild(a);
+        helpNav.push({ a: a, h: el });
+      }
+      content.appendChild(el);
+    });
+    nav.appendChild(title);
+    nav.appendChild(list);
+    doc.appendChild(nav);
+    doc.appendChild(content);
+    body.onscroll = syncHelpNav;
+    syncHelpNav();
+  }
+
+  function syncHelpNav() {
+    if (!helpNav.length) return;
+    var body = $('helpBody');
+    var top = body.getBoundingClientRect().top;
+    var active = 0;
+    // 最后一节可能不够高、滚不到顶；已经到底时就高亮它。
+    if (body.scrollTop + body.clientHeight >= body.scrollHeight - 2) {
+      active = helpNav.length - 1;
+    } else {
+      for (var i = 0; i < helpNav.length; i++) {
+        if (helpNav[i].h.getBoundingClientRect().top - top <= 16) active = i;
+      }
+    }
+    for (var j = 0; j < helpNav.length; j++) {
+      var on = j === active;
+      helpNav[j].a.className = on ? 'active' : '';
+      if (on) helpNav[j].a.setAttribute('aria-current', 'location');
+      else helpNav[j].a.removeAttribute('aria-current');
+    }
+  }
 
   function openHelp() {
     var m = $('helpModal');
     if (!m) return;
     m.classList.remove('hidden');
-    if (helpLoaded) return;
+    var body = $('helpBody');
+    body.scrollTop = 0;
+    if (helpLoaded) { syncHelpNav(); return; }
     helpLoaded = true;
     fetch(BASE + 'help.html').then(function (r) { return r.text(); })
-      .then(function (html) { $('helpBody').innerHTML = html; })
-      .catch(function () { helpLoaded = false; $('helpBody').textContent = '帮助内容加载失败。'; });
+      .then(function (html) { body.innerHTML = html; buildHelpNav(); })
+      .catch(function () { helpLoaded = false; body.textContent = '帮助内容加载失败。'; });
   }
 
   function closeHelp() {

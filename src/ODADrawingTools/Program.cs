@@ -52,6 +52,33 @@ namespace ODADrawingTools
     // 用来指定非系统字体（方正/华文/THFont 等 SHX、TTF）所在文件夹。
     public static readonly List<string> ExtraFontDirs = new List<string>();
 
+    // 外部参照搜索目录（多个用 ; 分隔）：由主程序通过 DWGBP_XREF_DIRS 传入。
+    // 拖拽添加时浏览器不给原路径, 图纸被复制到临时目录, 同目录的参照 DWG 就不见了；
+    // 主程序把「添加过文件的目录」传进来, 让 ODA 按文件名在这些目录里补齐参照。
+    public static readonly List<string> ExtraXRefDirs = new List<string>();
+
+    // 外部参照解析: 图纸记录的路径 → 主图同目录 → 主程序给的搜索目录。
+    internal static string FindXRef(string file, Database db)
+    {
+      if (File.Exists(file)) return file;
+      string dbFile = "";
+      try { dbFile = db != null ? db.Filename : ""; } catch { }
+      string dbDir = "";
+      try { dbDir = Path.GetDirectoryName(dbFile) ?? ""; } catch { }
+      if (dbDir.Length > 0)
+      {
+        string p = Path.Combine(dbDir, Path.GetFileName(file));
+        if (File.Exists(p)) return p;
+      }
+      foreach (string dir in ExtraXRefDirs)
+      {
+        if (string.IsNullOrEmpty(dir)) continue;
+        string p = Path.Combine(dir, Path.GetFileName(file));
+        if (File.Exists(p)) return p;
+      }
+      return "";
+    }
+
     // 按映射表把 TTF 文件名解析为系统实际字体文件：
     // 1) 英文面名直接当文件名试 (SimSun.ttf → SimSun.ttf/.ttc)
     // 2) 查注册表 HKLM\...\Fonts：值名以英文面名或中文名开头 → 字体文件
@@ -200,21 +227,9 @@ namespace ODADrawingTools
         string byFace = ResolveSystemFontByFace(file);
         if (byFace != null) return byFace;
       }
-      // 其它文件类型（外部参照 xref、图像等）：
-      // 1) 先按传入路径（通常为图纸中记录的绝对路径）直接查找
-      if (File.Exists(file)) return file;
-      // 2) 再按被加载图纸所在目录查找（仅取文件名）
-      string dbFile = "";
-      try { dbFile = db != null ? db.Filename : ""; } catch { }
-      string dbDir = "";
-      try { dbDir = Path.GetDirectoryName(dbFile) ?? ""; } catch { }
-      if (dbDir.Length > 0)
-      {
-        string p = Path.Combine(dbDir, Path.GetFileName(file));
-        if (File.Exists(p)) return p;
-      }
-      // 3) ODA 默认实现为抽象方法不可调用；未找到返回空串
-      return "";
+      // 其它文件类型（外部参照 xref、图像等）：走统一解析
+      // （图纸路径 → 主图目录 → DWGBP_XREF_DIRS 搜索目录）
+      return FindXRef(file, db);
     }
     public override bool GetPassword(string dwgName, PasswordOptions options, out string pass) { pass = ""; return false; }
   }
@@ -244,6 +259,12 @@ namespace ODADrawingTools
         {
           string t = d.Trim();
           if (t.Length > 0) HostApp.ExtraFontDirs.Add(t);
+        }
+        string xrefDirs = Environment.GetEnvironmentVariable("DWGBP_XREF_DIRS") ?? "";
+        foreach (string d in xrefDirs.Split(';'))
+        {
+          string t = d.Trim();
+          if (t.Length > 0 && Directory.Exists(t)) HostApp.ExtraXRefDirs.Add(t);
         }
       }
       catch { }
@@ -1056,6 +1077,14 @@ namespace ODADrawingTools
       catch { return ""; }
     }
 
+    // 外部参照文件能否解析到（与 HostApp.FindFile 对 xref 的查找顺序一致）。
+    // 拖拽添加时图纸被复制进临时目录，若只拖了主图、没一起拖参照 DWG，
+    // ODA 会把找不到的参照渲染成 "Xref .\xxx.dwg" 占位文字，出图看似成功实则错误。
+    static string ResolveXRefPath(string file, Database db)
+    {
+      return HostApp.FindXRef(file, db);
+    }
+
     // 参照名匹配：块名匹配，或该块是外部参照时按参照文件名/完整路径匹配。
     // 这样 --ref 图框_Ref.dwg 就能一次命中所有引用了同一张图的外部参照实例。
     static bool RefMatches(BlockReference br, string pattern)
@@ -1069,7 +1098,8 @@ namespace ODADrawingTools
     }
 
     // 收集打印任务：根据空间过滤 + 参照名匹配，每个匹配参照图框 → 一页
-    static List<PlotJob> CollectPlotJobs(Database db, string refer, string space, string frameOrder)
+    static List<PlotJob> CollectPlotJobs(Database db, string refer, string space, string frameOrder,
+        List<string> missingXRefs)
     {
       var jobs = new List<PlotJob>();
       bool scanModel = (space == "model" || space == "both");
@@ -1085,7 +1115,7 @@ namespace ODADrawingTools
           if (refer.Length == 0)
             jobs.Add(new PlotJob { LayoutName = layoutName });
           else
-            AddBlockRefJobs(jobs, bt[BlockTableRecord.ModelSpace], layoutName, refer, frameOrder);
+            AddBlockRefJobs(jobs, bt[BlockTableRecord.ModelSpace], layoutName, refer, frameOrder, db, missingXRefs);
         }
         // 各布局（图纸空间）
         // 按 AutoCAD 的布局标签页顺序(TabOrder)遍历：DWG/DXF 里布局字典的存储顺序是乱的
@@ -1123,7 +1153,7 @@ namespace ODADrawingTools
               if (refer.Length == 0)
                 jobs.Add(new PlotJob { LayoutName = layoutName });
               else
-                AddBlockRefJobs(jobs, btrId, layoutName, refer, frameOrder);
+                AddBlockRefJobs(jobs, btrId, layoutName, refer, frameOrder, db, missingXRefs);
             }
           }
         }
@@ -1169,7 +1199,8 @@ namespace ODADrawingTools
     }
 
     // 扫描某空间（块表记录）下的块参照/外部参照，按名匹配，每个实例生成一个窗口打印页
-    static void AddBlockRefJobs(List<PlotJob> jobs, ObjectId btrId, string layoutName, string refer, string frameOrder)
+    static void AddBlockRefJobs(List<PlotJob> jobs, ObjectId btrId, string layoutName, string refer,
+        string frameOrder, Database db, List<string> missingXRefs)
     {
       var mine = new List<PlotJob>();
       using (BlockTableRecord btr = (BlockTableRecord)btrId.GetObject(OpenMode.ForRead))
@@ -1181,6 +1212,14 @@ namespace ODADrawingTools
             BlockReference br = obj as BlockReference;
             if (br == null) continue;
             if (!RefMatches(br, refer)) continue;
+            string xr = XRefPath(br);
+            if (xr.Length > 0 && ResolveXRefPath(xr, db).Length == 0)
+            {
+              // 别把参照丢失时 ODA 生成的 "Xref .\xxx.dwg" 占位文字当成图框出图。
+              string fn = Path.GetFileName(xr);
+              if (!missingXRefs.Contains(fn)) missingXRefs.Add(fn);
+              continue;
+            }
             try
             {
               Extents3d ext = br.GeometricExtents;
@@ -1188,7 +1227,7 @@ namespace ODADrawingTools
               double maxX = ext.MaxPoint.X, maxY = ext.MaxPoint.Y;
               double w = maxX - minX, h = maxY - minY;
               if (w <= 1e-6 || h <= 1e-6) continue;
-              string xpath = XRefPath(br);
+              string xpath = xr;
               // 窗口向内收缩 1mm：图框文件的几何范围通常撑满整张纸，
               // 其内部自带的图纸边界线恰压在窗口边缘上，会被打印成页面边缘的细线；
               // 内缩后裁掉这些边界线（图框可见内容距页边有较大内边距，不受影响）。
@@ -1226,6 +1265,35 @@ namespace ODADrawingTools
       }
       SortFrameJobs(mine, frameOrder);
       jobs.AddRange(mine);
+    }
+
+    // 把模型空间的世界坐标窗口换算成活动视口的视平面坐标。
+    // PlotSettingsValidator.SetPlotWindowArea 在模型空间收的是视平面坐标（不是 WCS），
+    // 直接把块参照的 GeometricExtents(WCS) 传进去时窗口虽然能设置成功，导出时却
+    // 落不到任何实体上，PDF 就成了空白页。
+    // 换算对应 ODA 官方示例：vecX=up×dir, prTarg=target-vecX*offset.x-up*offset.y，
+    // 再把世界坐标点相对 prTarg 投影到 vecX/up 两根轴上。
+    // 视口缺失/异常时原样返回，交给调用方的 Guard 降级处理。
+    static Extents2d ProjectModelWindowToView(Database db, Extents2d w)
+    {
+      try
+      {
+        using (DBObject vpObj = db.CurrentViewportTableRecordId.GetObject(OpenMode.ForRead))
+        {
+          AbstractViewPE avpe = new AbstractViewPE(vpObj);
+          Vector3d vy = avpe.UpVector;
+          Vector3d cross = vy.CrossProduct(avpe.Direction);
+          if (cross.Length < 1e-9) return w;
+          Vector3d vx = cross / cross.Length;
+          Point3d prTarg = avpe.Target - vx * avpe.ViewOffset.X - vy * avpe.ViewOffset.Y;
+          Vector3d d1 = new Point3d(w.MinPoint.X, w.MinPoint.Y, 0) - prTarg;
+          Vector3d d2 = new Point3d(w.MaxPoint.X, w.MaxPoint.Y, 0) - prTarg;
+          return new Extents2d(
+              new Point2d(d1.DotProduct(vx), d1.DotProduct(vy)),
+              new Point2d(d2.DotProduct(vx), d2.DotProduct(vy)));
+        }
+      }
+      catch (System.Exception) { return w; }
     }
 
     // 将单个打印任务导出为 PDF（窗口打印或整布局缩放打印）
@@ -1385,12 +1453,15 @@ namespace ODADrawingTools
                 });
               if (window != null)
               {
+                // 模型空间要用视平面坐标；图纸空间布局的坐标本身就是纸面坐标，不换算。
+                Extents2d plotWindow = string.Equals(layoutName, "Model", StringComparison.OrdinalIgnoreCase)
+                    ? ProjectModelWindowToView(database, window.Value) : window.Value;
                 // 注意顺序：Teigha 4.02 的 SetPlotType(kWindow) 会校验当前窗口区域，
                 // 未设置有效窗口时抛 eInvalidInput，必须先 SetPlotWindowArea 再 SetPlotType。
                 // 另：图纸空间布局若打印配置损坏/缺失，PlotSettingsValidator 全部方法抛
                 // eNullObjectId（连 SetPlotRotation 都会失败），此时回退为布局自带打印区域，
                 // 由下面的 ZoomToExtentsMode 兜底缩放，不中断整个 PDF 导出。
-                Guard("打印窗口", delegate { psv.SetPlotWindowArea(lay, window.Value); });
+                Guard("打印窗口", delegate { psv.SetPlotWindowArea(lay, plotWindow); });
                 Guard("打印区域(窗口)", delegate { psv.SetPlotType(lay, PlotType.Window); });
               }
               else
@@ -1862,11 +1933,21 @@ namespace ODADrawingTools
           FixEmptyTextStyles(database);
           NormalizeTextJustification(database);
           ApplyCtb(database, ctb);
-          List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder);
+          var missingXRefs = new List<string>();
+          List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
+          if (missingXRefs.Count > 0)
+          {
+            Console.Error.WriteLine("ERROR: 外部参照文件未找到: " + string.Join("、", missingXRefs.ToArray()) +
+                "。请把参照 DWG 与主图一起添加/拖入，否则图框会变成占位文字。");
+            try { File.Delete(output); } catch { }   // 别让上次成功的 PDF 冒充本次结果
+            Environment.Exit(1);                      // 参照缺失时 ODA 的 Database.Dispose 可能抛异常
+            return 1;
+          }
           if (jobs.Count == 0)
           {
             Console.Error.WriteLine("ERROR: 未找到可打印内容 (参照: " + (refer.Length == 0 ? "<整图>" : refer) + ", 空间: " + space + ")");
-            dd.Dispose();
+            try { File.Delete(output); } catch { }
+            Environment.Exit(1);
             return 1;
           }
           Console.Error.WriteLine("STEP: 生成 " + jobs.Count + " 页...");
@@ -1925,7 +2006,14 @@ namespace ODADrawingTools
               FixEmptyTextStyles(database);
               NormalizeTextJustification(database);
               ApplyCtb(database, ctb);
-              List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder);
+              var missingXRefs = new List<string>();
+              List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
+              if (missingXRefs.Count > 0)
+              {
+                Console.Error.WriteLine("FAIL: " + input + " -> 外部参照文件未找到: " +
+                    string.Join("、", missingXRefs.ToArray()) + "。请把参照 DWG 与主图一起添加/拖入。");
+                continue;
+              }
               if (jobs.Count == 0) { Console.Error.WriteLine("WARN: " + input + " 无匹配打印内容，跳过"); continue; }
               List<string> temps = ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex);
               if (temps.Count == 1) File.Copy(temps[0], outPdf, true);
@@ -1986,7 +2074,14 @@ namespace ODADrawingTools
               FixEmptyTextStyles(database);
               NormalizeTextJustification(database);
               ApplyCtb(database, ctb);
-              List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder);
+              var missingXRefs = new List<string>();
+              List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
+              if (missingXRefs.Count > 0)
+              {
+                Console.Error.WriteLine("FAIL: " + input + " -> 外部参照文件未找到: " +
+                    string.Join("、", missingXRefs.ToArray()) + "。请把参照 DWG 与主图一起添加/拖入。");
+                continue;
+              }
               if (jobs.Count == 0) { Console.Error.WriteLine("WARN: " + input + " 无匹配打印内容，跳过"); continue; }
               allTemps.AddRange(ExportJobsToTemps(database, jobs, title, author, true, false, pw, ph, pex));
               okCount++;

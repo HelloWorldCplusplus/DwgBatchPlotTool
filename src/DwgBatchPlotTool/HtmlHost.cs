@@ -53,6 +53,9 @@ namespace DwgBatchPlotTool
         private readonly DialogPump _dialogs = new DialogPump();
         private readonly ManualResetEvent _exit = new ManualResetEvent(false);
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+        // 添加过的图纸目录: 拖拽的文件被复制进临时目录, 参照 DWG 可能还在原目录。
+        // 把这些目录传给 ODA 做外部参照搜索, 不用浏览器拿绝对路径。
+        private readonly HashSet<string> _knownDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly string _sysTheme;   // 系统深浅色 (settings.ini 没写主题时用它)
 
         private CancellationTokenSource _cts;
@@ -80,6 +83,8 @@ namespace DwgBatchPlotTool
                 }
             }
             _settings = new Settings(sfile);
+            foreach (string d in _settings.Get("xrefDirs", "").Split(';'))
+                if (Directory.Exists(d)) _knownDirs.Add(d);
             _sysTheme = SystemIsDark() ? "dark" : "light";
             _refs.Error += delegate(string path, string err) { Log("参照名识别失败: " + path + " — " + err); };
             ApplyFontsDir(CurrentOptions());
@@ -399,6 +404,26 @@ namespace DwgBatchPlotTool
                 if (arr != null) foreach (var o in arr) if (o != null) paths.Add(o.ToString());
             }
             paths.Sort(StringComparer.OrdinalIgnoreCase);
+            bool newDir = false;
+            foreach (var p in paths)
+            {
+                try
+                {
+                    string d = Path.GetDirectoryName(Path.GetFullPath(p));
+                    if (!string.IsNullOrEmpty(d))
+                        lock (_knownDirs) if (_knownDirs.Add(d)) newDir = true;
+                }
+                catch { }
+            }
+            if (newDir)
+            {
+                // 拖拽的临时目录只对本次会话有用, 不写进设置长期积累
+                string dropRoot = Path.Combine(Path.GetTempPath(), "dwgbp-drop");
+                lock (_knownDirs)
+                    _settings.Set("xrefDirs", string.Join(";", _knownDirs
+                        .Where(d => !d.StartsWith(dropRoot, StringComparison.OrdinalIgnoreCase)).ToArray()));
+                _settings.Save();
+            }
 
             int added = 0;
             lock (_state.Sync)
@@ -658,11 +683,25 @@ namespace DwgBatchPlotTool
                 foreach (var i in items) { i.Status = "待处理"; i.OutPath = ""; i.Elapsed = 0; }
             }
 
+            ApplyXRefSearchDirs(items);
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             Task.Run(delegate { RunBatch(opt, items, inputs, token); });
 
             return new Dictionary<string, object> { { "ok", true }, { "options", merged } };
+        }
+
+        /// <summary>
+        /// 把「添加过的目录 + 本次列表里的目录」传给 ODA：拖拽时图纸落到临时目录，
+        /// 外部参照 DWG 还在原来的目录，引擎按文件名到这里补找（浏览器拿不到原路径）。
+        /// </summary>
+        private void ApplyXRefSearchDirs(List<HostItem> items)
+        {
+            var dirs = new List<string>();
+            lock (_knownDirs) dirs.AddRange(_knownDirs);
+            foreach (var i in items) if (!string.IsNullOrEmpty(i.Dir)) dirs.Add(i.Dir);
+            var distinct = new HashSet<string>(dirs, StringComparer.OrdinalIgnoreCase);
+            Environment.SetEnvironmentVariable("DWGBP_XREF_DIRS", string.Join(";", distinct.ToArray()));
         }
 
         private void RunBatch(PlotOptions opt, List<HostItem> items, List<string> inputs, CancellationToken token)

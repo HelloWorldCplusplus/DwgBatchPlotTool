@@ -274,7 +274,44 @@ table#refTable tbody tr:hover td { background: var(--sel); }
   padding: 9px 14px; border-top: 1px solid var(--border); background: var(--panel-alt);
 }
 
-.help-doc { font-size: 13px; line-height: 1.65; }
+.help-doc {
+  display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 18px;
+  align-items: start; font-size: 13px; line-height: 1.65;
+}
+.help-content { min-width: 0; }
+.help-nav {
+  position: sticky; top: 0; align-self: start;
+  max-height: calc(100vh - 140px); overflow: auto;
+  padding: 4px 8px 12px 0; border-right: 1px solid var(--border-soft);
+}
+.help-nav-title {
+  padding: 4px 10px 6px; font-size: 11.5px; font-weight: 700;
+  letter-spacing: .1em; color: var(--muted);
+}
+.help-nav-links a {
+  display: block; padding: 4px 10px; border-radius: 5px;
+  color: var(--muted); text-decoration: none; font-size: 12.5px; line-height: 1.4;
+}
+.help-nav-links a:hover { background: var(--panel-alt); color: var(--text); }
+.help-nav-links a.active { background: var(--panel-alt); color: var(--accent); font-weight: 600; }
+@media (max-width: 720px) {
+  .help-doc { grid-template-columns: 132px minmax(0, 1fr); gap: 12px; }
+}
+@media (max-width: 560px) {
+  /* 窗口太窄时左栏会把正文挤没了: 目录改成顶部横条, 横向滚动 */
+  .modal { padding: 8px; }
+  .modal-body { padding: 4px 10px 12px; }
+  .help-doc { display: block; }
+  .help-nav {
+    display: flex; align-items: center; gap: 4px;
+    max-height: none; overflow-x: auto; overflow-y: hidden;
+    margin-bottom: 10px; padding: 6px 0;
+    border-right: none; border-bottom: 1px solid var(--border-soft); background: var(--panel);
+  }
+  .help-nav-title { display: none; }
+  .help-nav-links { display: flex; gap: 2px; }
+  .help-nav-links a { white-space: nowrap; padding: 3px 8px; }
+}
 .help-doc h2 {
   font-size: 13.5px; font-weight: 700; letter-spacing: .04em;
   margin: 20px 0 8px; padding-bottom: 4px; color: var(--text);
