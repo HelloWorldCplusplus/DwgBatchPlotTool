@@ -4,7 +4,7 @@
 
 本程序开源免费使用，严禁转卖，否则生儿子没屁眼。
 
-当前版本：**1.0.6**（版本号在 `src\DwgBatchPlotTool\DwgBatchPlotTool.csproj` 与 `src\ODADrawingTools\ODADrawingTools.csproj` 的 `<Version>` 里，界面与帮助页显示的就是它）
+当前版本：**1.0.7**（版本号在 `src\DwgBatchPlotTool\DwgBatchPlotTool.csproj` 与 `src\ODADrawingTools\ODADrawingTools.csproj` 的 `<Version>` 里，界面与帮助页显示的就是它）
 
 ## 支持作者
 
@@ -426,7 +426,7 @@ build.bat
 
 ## 版本变更
 
-### 1.0.6
+### 1.0.7
 
 * **主界面改为原生窗口**：不再用 Edge/Chrome 的 `--app` 打开网页，主界面是纯 WinForms（自带控件 + 自绘圆角/深色主题），启动即弹窗、关窗即退出；拖拽直接使用真实路径，不再复制到临时目录。
 * **帮助页接回按钮**：「帮助」打开一个独立帮助页（Edge/Chrome 应用窗口，没有就用默认浏览器），左侧按章节自动生成目录，点击跳转、滚动高亮。

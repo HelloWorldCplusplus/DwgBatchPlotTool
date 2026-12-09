@@ -588,6 +588,12 @@
     api('clear').then(function () { selected = {}; refresh(); });
   };
 
+  $('btnClearLog').onclick = function () {
+    $('log').innerHTML = '';
+    lastLogLen = -1;
+    api('clear-log').then(function () { refresh(); });
+  };
+
   // 全局打印样式下拉: 与列表列共用候选项、浏览项与失效兜底, 选完按同样的方式防回弹。
   // select 会同时触发 input 和 change; 两个都得拦住 optPane 的自动存盘,
   // 否则选「浏览…」时哨兵值 __browse__ 会被当成 CTB 路径写进 settings.ini。

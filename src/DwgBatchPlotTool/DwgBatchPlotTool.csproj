@@ -12,7 +12,7 @@
     <Company>唐明龙</Company>
     <Authors>唐明龙</Authors>
     <Copyright>Copyright © 2026 唐明龙 (QQ 979123550)</Copyright>
-    <Version>1.0.6</Version>
+    <Version>1.0.7</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>..\..\bin\</OutputPath>
@@ -42,13 +42,39 @@
     <EmbeddedResource Include="ui\help-page.html" LogicalName="DwgBatchPlotTool.ui.help-page.html" />
     <EmbeddedResource Include="ui\*.png" LogicalName="DwgBatchPlotTool.ui.%(Filename)%(Extension)" />
   </ItemGroup>
-  <!-- 运行目录自包含: 把 ODA 运行库 / 字体 / 打印样式一起带上, 整个 bin\ 可直接拷到别的机器运行 -->
+  <!-- ACadSharp 纯 C# 解析器: dll 随仓库放在 ACadSharp\, 不依赖 NuGet 还原。
+       Private=false: 由下面的 CopyRuntime 统一放到 exe 同目录, 避免构建时重复拷贝。 -->
+  <ItemGroup>
+    <Reference Include="ACadSharp">
+      <HintPath>..\..\ACadSharp\ACadSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Memory">
+      <HintPath>..\..\ACadSharp\System.Memory.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Buffers">
+      <HintPath>..\..\ACadSharp\System.Buffers.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Numerics.Vectors">
+      <HintPath>..\..\ACadSharp\System.Numerics.Vectors.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Runtime.CompilerServices.Unsafe">
+      <HintPath>..\..\ACadSharp\System.Runtime.CompilerServices.Unsafe.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <!-- 运行目录自包含: 把 ACadSharp / ODA 运行库 / 字体 / 打印样式一起带上, 整个 bin\ 可直接拷到别的机器运行 -->
   <Target Name="CopyRuntime" AfterTargets="Build">
     <ItemGroup>
+      <RuntimeAcadSharp Include="$(MSBuildThisFileDirectory)..\..\ACadSharp\*.dll" />
       <RuntimeOda Include="$(MSBuildThisFileDirectory)..\..\ODA\**\*.*" Exclude="$(MSBuildThisFileDirectory)..\..\ODA\**\*.pdb" />
       <RuntimeFonts Include="$(MSBuildThisFileDirectory)..\..\Fonts\**\*.*" />
       <RuntimePlotStyles Include="$(MSBuildThisFileDirectory)..\..\PlotStyles\**\*.*" />
     </ItemGroup>
+    <Copy SourceFiles="@(RuntimeAcadSharp)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(RuntimeOda)" DestinationFolder="$(OutDir)ODA\%(RecursiveDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(RuntimeFonts)" DestinationFolder="$(OutDir)Fonts\%(RecursiveDir)" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(RuntimePlotStyles)" DestinationFolder="$(OutDir)PlotStyles\%(RecursiveDir)" SkipUnchangedFiles="true" />

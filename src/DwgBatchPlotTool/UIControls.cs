@@ -120,6 +120,8 @@ namespace DwgBatchPlotTool
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool ValidateRect(IntPtr hWnd, IntPtr rect);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool RedrawWindow(IntPtr hWnd, IntPtr rect, IntPtr region, uint flags);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")]
         private static extern IntPtr CreateSolidBrush(int crColor);
         [System.Runtime.InteropServices.DllImport("gdi32.dll")]
@@ -134,6 +136,9 @@ namespace DwgBatchPlotTool
         private const int WM_NCPAINT = 0x0085;
         private const int WM_CTLCOLOREDIT = 0x0119;
         private const int WM_CTLCOLORLISTBOX = 0x0137;
+        private const uint RDW_INVALIDATE = 0x0001;
+        private const uint RDW_ALLCHILDREN = 0x0080;
+        private const uint RDW_UPDATENOW = 0x0100;
 
         public static void Validate(IntPtr handle)
         {
@@ -153,14 +158,44 @@ namespace DwgBatchPlotTool
         public static void DarkScrollbar(Control c)
         {
             if (c == null) return;
-            if (c.IsHandleCreated) ApplyScrollbarTheme(c.Handle);
-            else c.HandleCreated += delegate { ApplyScrollbarTheme(c.Handle); };
+            // Panel 的滚动条属于自身窗口, DataGridView 的滚动条则是独立的子控件。
+            // 两者都要设置, 否则深色表格里仍会露出系统浅色滚动条。
+            ApplyScrollbarTheme(c);
+            c.HandleCreated += delegate
+            {
+                ApplyScrollbarTheme(c);
+                HookChildScrollbars(c);
+            };
+            c.ControlAdded += delegate(object sender, ControlEventArgs e) { HookChildScrollbars(e.Control); };
+            HookChildScrollbars(c);
+        }
+
+        private static void HookChildScrollbars(Control parent)
+        {
+            if (parent == null) return;
+            var bar = parent as ScrollBar;
+            if (bar != null)
+            {
+                if (bar.IsHandleCreated) ApplyScrollbarTheme(bar.Handle);
+                else bar.HandleCreated += delegate(object sender, EventArgs e) { ApplyScrollbarTheme(((Control)sender).Handle); };
+                return;
+            }
+            foreach (Control child in parent.Controls) HookChildScrollbars(child);
+        }
+
+        private static void ApplyScrollbarTheme(Control c)
+        {
+            if (c != null && c.IsHandleCreated && !c.IsDisposed) ApplyScrollbarTheme(c.Handle);
         }
 
         private static void ApplyScrollbarTheme(IntPtr handle)
         {
             if (handle == IntPtr.Zero) return;
-            try { SetWindowTheme(handle, "DarkMode_Explorer", null); }
+            try
+            {
+                SetWindowTheme(handle, "DarkMode_Explorer", null);
+                RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
             catch (DllNotFoundException) { }
             catch (EntryPointNotFoundException) { }
         }

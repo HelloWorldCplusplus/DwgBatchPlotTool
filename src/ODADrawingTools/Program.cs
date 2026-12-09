@@ -18,6 +18,240 @@ using Teigha.Geometry;
 
 namespace ODADrawingTools
 {
+  // 字体内部名解析器：
+  // - TTF/TTC/OTF 读 sfnt name 表（族名/完整名/PostScript 名），同时兼容中文 name 记录；
+  // - SHX 读 unifont 头中的字体名（"AutoCAD-86 unifont ...\x1a" 之后的长度+名字）；
+  // - 文件名只是兜底，不解析字体文件内部元数据的旧逻辑仍保留在 FindFile 中。
+  static class FontNameResolver
+  {
+    class CacheEntry
+    {
+      public long Length;
+      public DateTime LastWriteUtc;
+      public string[] Names;
+    }
+
+    static readonly object Sync = new object();
+    static readonly Dictionary<string, CacheEntry> Cache =
+        new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+    static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    static readonly int[] FaceNameIds = { 1, 3, 4, 6, 16, 18 };
+    static readonly string[] FontExtensions = { ".ttf", ".ttc", ".otf", ".shx" };
+
+    public static bool IsCandidate(string path)
+    {
+      string ext = Path.GetExtension(path).ToLowerInvariant();
+      return Array.IndexOf(FontExtensions, ext) >= 0;
+    }
+
+    public static bool Matches(string path, string requested)
+    {
+      string want = Normalize(requested);
+      if (want.Length == 0) return false;
+      foreach (string name in GetNames(path))
+      {
+        if (Normalize(name) == want) return true;
+      }
+      return false;
+    }
+
+    static string[] GetNames(string path)
+    {
+      string key;
+      long length;
+      DateTime lastWrite;
+      try
+      {
+        key = Path.GetFullPath(path);
+        FileInfo fi = new FileInfo(key);
+        length = fi.Length;
+        lastWrite = fi.LastWriteTimeUtc;
+      }
+      catch { return new string[0]; }
+
+      CacheEntry cached;
+      lock (Sync)
+      {
+        if (Cache.TryGetValue(key, out cached)
+            && cached.Length == length && cached.LastWriteUtc == lastWrite)
+          return cached.Names;
+      }
+
+      string[] names = new string[0];
+      try { names = Parse(File.ReadAllBytes(key)); }
+      catch (System.Exception ex)
+      {
+        Console.Error.WriteLine("WARN: 读取字体内部名失败 '" + key + "': " + ex.Message);
+      }
+
+      lock (Sync)
+      {
+        Cache[key] = new CacheEntry { Length = length, LastWriteUtc = lastWrite, Names = names };
+      }
+      return names;
+    }
+
+    static string[] Parse(byte[] data)
+    {
+      List<string> names = new List<string>();
+      if (data == null || data.Length < 12) return names.ToArray();
+
+      uint magic = ReadU32BE(data, 0);
+      if (magic == 0x74746366) // 'ttcf'
+      {
+        uint count = ReadU32BE(data, 8);
+        if (count > 64) count = 64;
+        for (uint i = 0; i < count; i++)
+        {
+          int off = (int)ReadU32BE(data, 12 + (int)i * 4);
+          AddSfntNames(data, off, names);
+        }
+      }
+      else if (magic == 0x00010000 || magic == 0x4F54544F // 'OTTO'
+               || magic == 0x74727565 || magic == 0x74797031) // 'true' / 'typ1'
+      {
+        AddSfntNames(data, 0, names);
+      }
+      else
+      {
+        string shxName = ReadShxName(data);
+        if (!string.IsNullOrWhiteSpace(shxName)) names.Add(shxName);
+      }
+      return names.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    static void AddSfntNames(byte[] data, int sfntOffset, List<string> names)
+    {
+      try
+      {
+        if (sfntOffset < 0 || sfntOffset + 12 > data.Length) return;
+        int numTables = ReadU16BE(data, sfntOffset + 4);
+        for (int i = 0; i < numTables; i++)
+        {
+          int rec = sfntOffset + 12 + i * 16;
+          if (rec + 16 > data.Length) break;
+          if (ReadU32BE(data, rec) != 0x6E616D65) continue; // 'name'
+          int tableOffset = sfntOffset + (int)ReadU32BE(data, rec + 8);
+          int tableLength = (int)ReadU32BE(data, rec + 12);
+          AddNameTable(data, tableOffset, tableLength, names);
+          break;
+        }
+      }
+      catch (System.Exception ex)
+      {
+        Console.Error.WriteLine("WARN: 解析 TTF name 表失败: " + ex.Message);
+      }
+    }
+
+    static void AddNameTable(byte[] data, int tableOffset, int tableLength, List<string> names)
+    {
+      if (tableOffset < 0 || tableLength < 6 || tableOffset + tableLength > data.Length) return;
+      int end = tableOffset + tableLength;
+      int count = ReadU16BE(data, tableOffset + 2);
+      int stringOffset = ReadU16BE(data, tableOffset + 4);
+      for (int i = 0; i < count; i++)
+      {
+        int rec = tableOffset + 6 + i * 12;
+        if (rec + 12 > end) break;
+        int platform = ReadU16BE(data, rec);
+        int encoding = ReadU16BE(data, rec + 2);
+        int nameId = ReadU16BE(data, rec + 6);
+        if (Array.IndexOf(FaceNameIds, nameId) < 0) continue;
+        int len = ReadU16BE(data, rec + 8);
+        int off = ReadU16BE(data, rec + 10);
+        int start = tableOffset + stringOffset + off;
+        if (start < 0 || start + len > end) continue;
+        string value = DecodeName(platform, encoding, data, start, len);
+        if (!string.IsNullOrWhiteSpace(value)) names.Add(value);
+      }
+    }
+
+    static string DecodeName(int platform, int encoding, byte[] data, int offset, int length)
+    {
+      try
+      {
+        if (platform == 0 || platform == 3)
+          return Encoding.BigEndianUnicode.GetString(data, offset, length).Trim('\0', ' ', '\t', '\r', '\n');
+        if (platform == 1)
+        {
+          try { return Encoding.GetEncoding(10000).GetString(data, offset, length).Trim('\0', ' ', '\t', '\r', '\n'); }
+          catch { }
+        }
+        if (platform == 2)
+          return Encoding.GetEncoding(28591).GetString(data, offset, length).Trim('\0', ' ', '\t', '\r', '\n');
+        try { return StrictUtf8.GetString(data, offset, length).Trim('\0', ' ', '\t', '\r', '\n'); }
+        catch { return Encoding.GetEncoding(28591).GetString(data, offset, length).Trim('\0', ' ', '\t', '\r', '\n'); }
+      }
+      catch { return ""; }
+    }
+
+    static string ReadShxName(byte[] data)
+    {
+      int term = -1;
+      int limit = Math.Min(64, data.Length);
+      for (int i = 0; i < limit; i++)
+      {
+        if (data[i] == 0x1A) { term = i; break; }
+      }
+      if (term < 0 || term + 7 > data.Length) return null;
+
+      int p = term + 1;
+      // p..p+3: codepage; p+4..p+5: 名字记录长度（含这 2 字节本身）
+      int len = ReadU16LE(data, p + 4);
+      if (len < 3 || len > 512) return null;
+      int start = p + 6;
+      int max = Math.Min(data.Length, start + len - 2);
+      int nul = Array.IndexOf(data, (byte)0, start, max - start);
+      if (nul < 0) nul = max;
+      if (nul <= start) return null;
+
+      byte[] raw = new byte[nul - start];
+      Array.Copy(data, start, raw, 0, raw.Length);
+      string name;
+      try { name = StrictUtf8.GetString(raw).Trim(); }
+      catch
+      {
+        try { name = Encoding.GetEncoding(936).GetString(raw).Trim(); }
+        catch { name = Encoding.GetEncoding(28591).GetString(raw).Trim(); }
+      }
+      // 解码失败的名字不要参与匹配，避免误把无关文件识别成字体。
+      if (name.IndexOf('\uFFFD') >= 0) return null;
+      return name;
+    }
+
+    static string Normalize(string value)
+    {
+      if (string.IsNullOrWhiteSpace(value)) return "";
+      string s = value.Trim();
+      foreach (string ext in FontExtensions)
+      {
+        if (s.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+        {
+          s = s.Substring(0, s.Length - ext.Length).Trim();
+          break;
+        }
+      }
+      s = Regex.Replace(s, @"\s*\((?:TrueType|OpenType)\)\s*$", "", RegexOptions.IgnoreCase);
+      s = Regex.Replace(s, @"\s+", " ");
+      return s.ToLowerInvariant();
+    }
+
+    static ushort ReadU16BE(byte[] b, int i)
+    {
+      return (ushort)((b[i] << 8) | b[i + 1]);
+    }
+
+    static ushort ReadU16LE(byte[] b, int i)
+    {
+      return (ushort)(b[i] | (b[i + 1] << 8));
+    }
+
+    static uint ReadU32BE(byte[] b, int i)
+    {
+      return ((uint)b[i] << 24) | ((uint)b[i + 1] << 16) | ((uint)b[i + 2] << 8) | b[i + 3];
+    }
+  }
+
   // 最小化的宿主服务实现：仅解析 .ctb/.stb 打印样式表路径，其余交给默认行为。
   class HostApp : HostApplicationServices
   {
@@ -193,6 +427,19 @@ namespace ODADrawingTools
           string p = Path.Combine(dir, file);
           if (File.Exists(p)) return p;
         }
+        // 新增：按字体内部名匹配（TTF name 表 / SHX unifont 头名）。
+        // 可处理图纸引用 "仿宋_GB2312"、磁盘上却是 "SIMFANG.TTF" 这类情形。
+        foreach (string dir in dirs)
+        {
+          if (!Directory.Exists(dir)) continue;
+          foreach (string f in Directory.GetFiles(dir))
+          {
+            if (!FontNameResolver.IsCandidate(f)) continue;
+            if (!FontNameResolver.Matches(f, file)) continue;
+            Console.Error.WriteLine("INFO: [FindFile] font请求 '" + file + "' 按字体内部名解析为 " + f);
+            return f;
+          }
+        }
         foreach (string dir in dirs)
         {
           if (!Directory.Exists(dir)) continue;
@@ -204,14 +451,14 @@ namespace ODADrawingTools
         }
         // TTF 找不到时回退 Windows 系统字体目录：
         // 图纸常写 "SimSun.ttf"，而系统里实际是 simsun.ttc（扩展名不同），
-        // 按基名匹配 ttf/ttc/otf，避免 TTF 文字因找不到字体而乱码/丢字
+        // 先按基名匹配 ttf/ttc/otf，再按 TTF name 表匹配真正的字体族名。
         Console.Error.WriteLine("INFO: [FindFile] font请求: '" + file + "'");
-        string ext2 = Path.GetExtension(file).ToLowerInvariant();
-        if (ext2 == ".ttf" || ext2 == ".ttc" || ext2 == ".otf")
+        string winFonts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
+        if (!Directory.Exists(winFonts)) winFonts = @"C:\Windows\Fonts";
+        if (Directory.Exists(winFonts))
         {
-          string winFonts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
-          if (!Directory.Exists(winFonts)) winFonts = @"C:\Windows\Fonts";
-          if (Directory.Exists(winFonts))
+          string ext2 = Path.GetExtension(file).ToLowerInvariant();
+          if (ext2 == ".ttf" || ext2 == ".ttc" || ext2 == ".otf")
           {
             string baseName = Path.GetFileNameWithoutExtension(file);
             foreach (string f in Directory.GetFiles(winFonts, baseName + ".*"))
@@ -219,6 +466,13 @@ namespace ODADrawingTools
               string e = Path.GetExtension(f).ToLowerInvariant();
               if (e == ".ttf" || e == ".ttc" || e == ".otf") return f;
             }
+          }
+          foreach (string f in Directory.GetFiles(winFonts))
+          {
+            if (!FontNameResolver.IsCandidate(f)) continue;
+            if (!FontNameResolver.Matches(f, file)) continue;
+            Console.Error.WriteLine("INFO: [FindFile] font请求 '" + file + "' 按系统字体内部名解析为 " + f);
+            return f;
           }
         }
         // 基名仍找不到 → 按"字体文件名→字体族"映射表（复制自主程序 DxfWriter 的 F2FMap）
@@ -2049,51 +2303,14 @@ namespace ODADrawingTools
       }
       string input = args[1];
       if (!File.Exists(input)) { Console.Error.WriteLine("ERROR: 输入文件不存在: " + input); return 1; }
+      Services dd = null;
       try
       {
-        Services dd = InitRuntime();
+        dd = InitRuntime();
         var map = new Dictionary<string, RefStat>(StringComparer.OrdinalIgnoreCase);
         var xmap = new Dictionary<string, RefStat>(StringComparer.OrdinalIgnoreCase);
-        using (Database database = new Database(false, false))
-        {
-          if (input.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(input, "");
-          else database.ReadDwgFile(input, FileOpenMode.OpenForReadAndAllShare, false, "");
-          HostApplicationServices.WorkingDatabase = database;
-          using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
-          using (DBDictionary layoutDict = (DBDictionary)database.LayoutDictionaryId.GetObject(OpenMode.ForRead))
-          {
-            ScanRefs(map, xmap, bt[BlockTableRecord.ModelSpace], "模型");
-            foreach (DBDictionaryEntry entry in layoutDict)
-            {
-              if (string.Equals(entry.Key, "Model", StringComparison.OrdinalIgnoreCase)) continue;
-              ObjectId layId = layoutDict.GetAt(entry.Key);
-              using (Layout lay = (Layout)layId.GetObject(OpenMode.ForRead))
-                ScanRefs(map, xmap, lay.BlockTableRecordId, entry.Key);
-            }
-          }
-        }
-        dd.Dispose();
-        var list = new List<RefStat>(map.Values);
-        list.Sort(delegate(RefStat a, RefStat b)
-        {
-          int c = b.Count.CompareTo(a.Count);
-          return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-        });
-        foreach (RefStat s in list)
-          Console.WriteLine(s.Name + "\t" + s.Count + "\t" + s.Space + "\t" +
-            s.W.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "\t" +
-            s.H.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
-        // 外部参照（被参照的 dwg/dxf）单独列出，作为图纸范围取值基准
-        var xlist = new List<RefStat>(xmap.Values);
-        xlist.Sort(delegate(RefStat a, RefStat b)
-        {
-          int c = b.Count.CompareTo(a.Count);
-          return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-        });
-        foreach (RefStat s in xlist)
-          Console.WriteLine(s.Name + "\t" + s.Count + "\t" + s.Space + "\t" +
-            s.W.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "\t" +
-            s.H.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "\t外部参照");
+        ScanRefsInFile(input, map, xmap);
+        PrintRefStats(map, xmap);
         return 0;
       }
       catch (System.Exception ex)
@@ -2101,6 +2318,54 @@ namespace ODADrawingTools
         Console.Error.WriteLine("ERROR: " + ex.Message);
         return 1;
       }
+      finally { if (dd != null) dd.Dispose(); }
+    }
+
+    static void ScanRefsInFile(string input, Dictionary<string, RefStat> map, Dictionary<string, RefStat> xmap)
+    {
+      using (Database database = new Database(false, false))
+      {
+        if (input.ToUpperInvariant().EndsWith(".DXF")) database.DxfIn(input, "");
+        else database.ReadDwgFile(input, FileOpenMode.OpenForReadAndAllShare, false, "");
+        HostApplicationServices.WorkingDatabase = database;
+        using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
+        using (DBDictionary layoutDict = (DBDictionary)database.LayoutDictionaryId.GetObject(OpenMode.ForRead))
+        {
+          ScanRefs(map, xmap, bt[BlockTableRecord.ModelSpace], "模型");
+          foreach (DBDictionaryEntry entry in layoutDict)
+          {
+            if (string.Equals(entry.Key, "Model", StringComparison.OrdinalIgnoreCase)) continue;
+            ObjectId layId = layoutDict.GetAt(entry.Key);
+            using (Layout lay = (Layout)layId.GetObject(OpenMode.ForRead))
+              ScanRefs(map, xmap, lay.BlockTableRecordId, entry.Key);
+          }
+        }
+      }
+    }
+
+    static void PrintRefStats(Dictionary<string, RefStat> map, Dictionary<string, RefStat> xmap)
+    {
+      var list = new List<RefStat>(map.Values);
+      list.Sort(delegate(RefStat a, RefStat b)
+      {
+        int c = b.Count.CompareTo(a.Count);
+        return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+      });
+      foreach (RefStat s in list)
+        Console.WriteLine(s.Name + "\t" + s.Count + "\t" + s.Space + "\t" +
+          s.W.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "\t" +
+          s.H.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+      // 外部参照（被参照的 dwg/dxf）单独列出，作为图纸范围取值基准
+      var xlist = new List<RefStat>(xmap.Values);
+      xlist.Sort(delegate(RefStat a, RefStat b)
+      {
+        int c = b.Count.CompareTo(a.Count);
+        return c != 0 ? c : string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+      });
+      foreach (RefStat s in xlist)
+        Console.WriteLine(s.Name + "\t" + s.Count + "\t" + s.Space + "\t" +
+          s.W.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "\t" +
+          s.H.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "\t外部参照");
     }
 
     // 扫描某空间下的块参照, 按名累计实例数与最大外接尺寸

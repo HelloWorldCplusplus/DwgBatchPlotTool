@@ -48,7 +48,7 @@ namespace DwgBatchPlotTool
             }
 
             // 纯 WinForms 原生界面, 不打开浏览器
-            Application.Run(new MainForm(url, host.UiTheme));
+            Application.Run(new MainForm(url, host.UiTheme, host));
             return 0;
         }
     }

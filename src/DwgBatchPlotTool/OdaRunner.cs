@@ -157,24 +157,29 @@ namespace DwgBatchPlotTool
             }
             foreach (string raw in (res.Output ?? "").Split('\n'))
             {
-                string line = raw.Trim();
-                if (line.Length == 0) continue;
-                string[] f = line.Split('\t');
-                if (f.Length < 2) continue;
-                var ri = new RefInfo { Name = f[0], File = file };
-                int c;
-                if (int.TryParse(f[1], out c)) ri.Count = c;
-                if (f.Length > 2) ri.Space = f[2];
-                double d;
-                if (f.Length > 3 && double.TryParse(f[3], System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out d)) ri.W = d;
-                if (f.Length > 4 && double.TryParse(f[4], System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out d)) ri.H = d;
-                // 第 6 列 = "外部参照" 表示这一行是被参照的 dwg/dxf 文件, 不是块名
-                if (f.Length > 5 && f[5].Trim() == "外部参照") ri.IsXref = true;
-                list.Add(ri);
+                var ri = ParseRefLine(raw.Trim(), file);
+                if (ri != null) list.Add(ri);
             }
             return list;
+        }
+
+        private static RefInfo ParseRefLine(string line, string file)
+        {
+            if (line.Length == 0) return null;
+            string[] f = line.Split('\t');
+            if (f.Length < 2) return null;
+            var ri = new RefInfo { Name = f[0], File = file };
+            int c;
+            if (int.TryParse(f[1], out c)) ri.Count = c;
+            if (f.Length > 2) ri.Space = f[2];
+            double d;
+            if (f.Length > 3 && double.TryParse(f[3], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out d)) ri.W = d;
+            if (f.Length > 4 && double.TryParse(f[4], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out d)) ri.H = d;
+            // 第 6 列 = "外部参照" 表示这一行是被参照的 dwg/dxf 文件, 不是块名
+            if (f.Length > 5 && f[5].Trim() == "外部参照") ri.IsXref = true;
+            return ri;
         }
 
         private static string Safe(Func<string> f)

@@ -69,6 +69,9 @@ namespace DwgBatchPlotTool
         private List<Dictionary<string, object>> _plotStyleCache = new List<Dictionary<string, object>>();
         private long _plotStyleCacheTicks;
 
+        /// <summary>后台状态变化 (如某张图的参照名识别完成), 界面据此立即刷新。</summary>
+        public event Action StateChanged;
+
         public HtmlHost()
         {
             _json.MaxJsonLength = 32 * 1024 * 1024;
@@ -90,6 +93,11 @@ namespace DwgBatchPlotTool
                 if (Directory.Exists(d)) _knownDirs.Add(d);
             _sysTheme = SystemIsDark() ? "dark" : "light";
             _refs.Error += delegate(string path, string err) { Log("参照名识别失败: " + path + " — " + err); };
+            _refs.Changed += delegate
+            {
+                var h = StateChanged;
+                if (h != null) h();
+            };
             ApplyFontsDir(CurrentOptions());
         }
 
@@ -157,7 +165,51 @@ namespace DwgBatchPlotTool
 
             _listener.BeginGetContext(OnContext, null);
             ThreadPool.QueueUserWorkItem(delegate { WatchIdle(); });
+            PrewarmRefCache();
             return true;
+        }
+
+        /// <summary>记住最近添加过的文件夹, 下次启动时后台预热参照缓存。</summary>
+        private void RememberRefDir(string dir)
+        {
+            try
+            {
+                var list = new List<string>();
+                foreach (string s in _settings.Get("refWarmDirs", "").Split(';'))
+                {
+                    string d = s.Trim();
+                    if (d.Length > 0 && Directory.Exists(d) &&
+                        !list.Any(x => string.Equals(x, d, StringComparison.OrdinalIgnoreCase)))
+                        list.Add(d);
+                }
+                list.Insert(0, dir);
+                if (list.Count > 5) list.RemoveRange(5, list.Count - 5);
+                _settings.Set("refWarmDirs", string.Join(";", list.ToArray()));
+                _settings.Save();
+            }
+            catch { }
+        }
+
+        /// <summary>启动时后台扫描上次用过的文件夹; 已有磁盘缓存时会很快跳过。</summary>
+        private void PrewarmRefCache()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    var files = new List<string>();
+                    foreach (string s in _settings.Get("refWarmDirs", "").Split(';'))
+                    {
+                        string d = s.Trim();
+                        if (!Directory.Exists(d)) continue;
+                        foreach (var pat in new[] { "*.dwg", "*.dxf" })
+                            try { files.AddRange(Directory.GetFiles(d, pat, SearchOption.AllDirectories)); }
+                            catch { }
+                    }
+                    if (files.Count > 0) _refs.Request(files);
+                }
+                catch { }
+            });
         }
 
         /// <summary>打开界面: 用系统默认浏览器。</summary>
@@ -246,6 +298,7 @@ namespace DwgBatchPlotTool
                     case "set-plot-style": SetPlotStyle(body); resp = null; break;
                     case "batch-set": resp = BatchSet(body); break;
                     case "clear": Clear(); resp = null; break;
+                    case "clear-log": ClearLog(); resp = null; break;
                     case "rescan": Rescan(); resp = null; break;
                     case "start": resp = StartBatch(body); break;
                     case "cancel": Cancel(); resp = null; break;
@@ -318,7 +371,7 @@ namespace DwgBatchPlotTool
                 d["summary"] = _state.Summary;
                 d["items"] = _state.Items.Select(i => new Dictionary<string, object>
                 {
-                    { "path", i.Path }, { "name", i.Name }, { "dir", i.Dir },
+                    { "path", i.Path }, { "name", i.Name }, { "dir", i.Dir }, { "rel", i.Rel },
                     { "size", i.Size }, { "status", i.Status }, { "elapsed", i.Elapsed },
                     { "out", i.OutPath }, { "checked", i.Checked }, { "refName", i.RefName },
                     { "scale", i.Scale }, { "plotStyle", i.PlotStyle }
@@ -409,6 +462,7 @@ namespace DwgBatchPlotTool
             string rootDir = string.IsNullOrEmpty(dir) ? null : Path.GetFullPath(dir);
             if (rootDir != null)
             {
+                RememberRefDir(rootDir);
                 var opt = SearchOption.AllDirectories;   // 添加文件夹一律含子目录
                 foreach (var pat in new[] { "*.dwg", "*.dxf" })
                     try { paths.AddRange(Directory.GetFiles(rootDir, pat, opt)); } catch { }
@@ -641,6 +695,12 @@ namespace DwgBatchPlotTool
                 _state.Summary = "就绪";
             }
             _refs.Forget(new string[0]);
+        }
+
+        /// <summary>只清空运行日志, 不动图纸列表和转换状态。</summary>
+        private void ClearLog()
+        {
+            lock (_state.Sync) _state.Log.Clear();
         }
 
         /// <summary>重新识别所有已加入图纸里的参照名 (清缓存后重扫)。</summary>

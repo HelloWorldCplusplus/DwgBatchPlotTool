@@ -20,6 +20,7 @@ namespace DwgBatchPlotTool
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
         private readonly System.Windows.Forms.Timer _poll = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _saveTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer _wakeTimer = new System.Windows.Forms.Timer();
 
         private DataGridView _grid;
         private TextBox _log;
@@ -41,6 +42,8 @@ namespace DwgBatchPlotTool
         private bool _filled;
         private bool _closing;
         private int _lastLogLen = -1;
+        private string _lastRefNamesKey = null;
+        private string _lastPlotStylesKey = null;
         private string _theme = "light";
         private Label _dropHint;
         private List<Dictionary<string, object>> _plotStyles = new List<Dictionary<string, object>>();
@@ -50,7 +53,15 @@ namespace DwgBatchPlotTool
         private bool _checkToggling;  // 勾选框手动翻转时避免 CellValueChanged 重复提交
         private HelpForm _helpForm;
 
-        public MainForm(string baseUrl, string theme = null)
+        // 文件夹控制行: 用私有区字符做前缀, 不会和任何真实图纸路径撞上
+        private const string FolderPrefix = "\uE000dir:";
+        private const string FollowGlobal = "随全局";
+        private const string Mixed = "（混合）";
+        private readonly HashSet<string> _collapsedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _folderRefPending = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _folderPsPending = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public MainForm(string baseUrl, string theme = null, HtmlHost host = null)
         {
             // baseUrl 形如 http://127.0.0.1:17845/t/<token>/index.html, 取目录部分作为 API 基地址
             int slash = baseUrl.LastIndexOf('/');
@@ -68,9 +79,25 @@ namespace DwgBatchPlotTool
             HandleCreated += delegate { DarkTitleBar.Apply(Handle, Dark); };
             _poll.Interval = 800;
             _poll.Tick += delegate { RefreshState(); };
+            // 后台识别完一张就尽快刷新; 150ms 合并连续完成的文件, 避免几百次重建整张表。
+            _wakeTimer.Interval = 150;
+            _wakeTimer.Tick += delegate { _wakeTimer.Stop(); RefreshState(); };
+            if (host != null)
+                host.StateChanged += delegate
+                {
+                    try
+                    {
+                        if (IsHandleCreated && !IsDisposed)
+                            BeginInvoke(new Action(delegate
+                            {
+                                if (!_closing && !_wakeTimer.Enabled) _wakeTimer.Start();
+                            }));
+                    }
+                    catch { }
+                };
             _saveTimer.Interval = 500;
             _saveTimer.Tick += delegate { _saveTimer.Stop(); SaveSettings(); };
-            Shown += delegate { RefreshState(); _poll.Start(); };
+            Shown += delegate { ApplyGridColumnWidths(); RefreshState(); _poll.Start(); };
             FormClosing += OnFormClosing;
         }
 
@@ -119,6 +146,11 @@ namespace DwgBatchPlotTool
             var logCard = new CardPanel(Dark) { Dock = DockStyle.Fill, Margin = new Padding(0, 6, 0, 0) };
             logCard.Controls.Add(BuildLogPane());
             left.Panel2.Controls.Add(logCard);
+            Shown += delegate
+            {
+                // 日志栏固定留矮一点, 窗口再高也把空间让给文件列表
+                left.SplitterDistance = Math.Max(Ui.S(200), left.Height - Ui.S(140));
+            };
 
             var optScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(2, 0, 2, 0) };
             _optRoot = BuildOptions();
@@ -173,7 +205,7 @@ namespace DwgBatchPlotTool
         private Control BuildToolbar()
         {
             var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Padding = new Padding(0, 2, 0, 0) };
-            bar.Controls.Add(MkBtn("添加文件", 96, delegate { Api("pick-files", null, r => { var arr = GetArray(r, "paths"); if (arr.Count > 0) Api("add", Obj("paths", arr), delegate { RefreshState(); }); }); }));
+            bar.Controls.Add(MkBtn("添加文件", 96, delegate { Api("pick-files", null, r => { var arr = GetStrings(r, "paths"); if (arr.Count > 0) Api("add", Obj("paths", arr), delegate { RefreshState(); }); }); }));
             bar.Controls.Add(MkBtn("添加文件夹", 116, delegate { Api("pick-folder", null, r => { string d = Str(r, "dir"); if (d.Length > 0) Api("add", Obj("dir", d, "recursive", true), delegate { RefreshState(); }); }); }));
             bar.Controls.Add(MkBtn("移除所选", 88, RemoveSelected));
             bar.Controls.Add(MkBtn("清空列表", 88, delegate { Api("clear", null, delegate { RefreshState(); }); }));
@@ -235,9 +267,10 @@ namespace DwgBatchPlotTool
                 ReadOnly = false,
                 SelectionMode = DataGridViewSelectionMode.FullRowSelect,
                 MultiSelect = true,
-                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                // 固定按 FillWeight 分配列宽; Fill 模式会在每次刷新时按内容重算, 添加过程中列宽会跳。
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None,
                 AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None,
-                ScrollBars = ScrollBars.Vertical,
+                ScrollBars = ScrollBars.Both,
                 RowHeadersVisible = false,
                 BackgroundColor = SwiftTheme.Card(Dark),
                 GridColor = SwiftTheme.SoftSep(Dark),
@@ -262,7 +295,7 @@ namespace DwgBatchPlotTool
                 Padding = new Padding(4, 0, 4, 0)
             };
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "name", HeaderText = "文件", Width = 200, MinimumWidth = 140, FillWeight = 26, ReadOnly = true });
-            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "dir", HeaderText = "目录", Width = 220, ReadOnly = true, Visible = false });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "dir", HeaderText = "目录", Width = 180, MinimumWidth = 100, FillWeight = 18, ReadOnly = true });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "size", HeaderText = "大小", Width = 60, MinimumWidth = 50, FillWeight = 6, ReadOnly = true });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "status", HeaderText = "状态", Width = 90, MinimumWidth = 70, FillWeight = 10, ReadOnly = true });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "elapsed", HeaderText = "耗时", Width = 55, MinimumWidth = 45, FillWeight = 6, ReadOnly = true });
@@ -278,6 +311,7 @@ namespace DwgBatchPlotTool
             // 勾选框由 CellMouseClick 手动翻转, 关掉原生编辑避免一次点击触发两次
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "checked", HeaderText = "转换", Width = 50, MinimumWidth = 40, FillWeight = 5, ReadOnly = true });
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "path", Visible = false });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "dirFull", Visible = false });
             _grid.CellValueChanged += GridCellChanged;
             _grid.CurrentCellDirtyStateChanged += delegate
             {
@@ -287,6 +321,7 @@ namespace DwgBatchPlotTool
             _grid.CellMouseClick += GridCellMouseClick;
             _grid.CellPainting += GridCellPainting;
             _grid.EditingControlShowing += GridEditingControlShowing;
+            _grid.ClientSizeChanged += delegate { ApplyGridColumnWidths(); };
             panel.Controls.Add(_grid);
 
             var cm = new ContextMenuStrip { BackColor = SwiftTheme.Card(Dark), ForeColor = SwiftTheme.Text(Dark) };
@@ -306,8 +341,22 @@ namespace DwgBatchPlotTool
 
         private Control BuildLogPane()
         {
-            var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8, 6, 8, 6) };
-            var head = new Label { Text = "运行日志", Dock = DockStyle.Top, AutoSize = true, MinimumSize = new Size(0, 22), Padding = new Padding(0, 0, 0, 2), Font = SwiftTheme.BodyBold, ForeColor = SwiftTheme.Text(Dark) };
+            var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8, 4, 8, 6) };
+            var head = new Panel { Dock = DockStyle.Top, Height = Ui.S(24) };
+            var clear = new RoundButton("清空", Dark) { Dock = DockStyle.Right, Width = Ui.S(44), Height = Ui.S(22), Margin = Padding.Empty };
+            clear.Click += delegate
+            {
+                try
+                {
+                    _log.Clear();
+                    _lastLogLen = -1;
+                    Api("clear-log", null, delegate { RefreshState(); });
+                }
+                catch (Exception ex) { Msg(ex.Message); }
+            };
+            var title = new Label { Text = "运行日志", Dock = DockStyle.Left, AutoSize = false, Width = Ui.S(64), TextAlign = ContentAlignment.MiddleLeft, Font = SwiftTheme.BodyBold, ForeColor = SwiftTheme.Text(Dark) };
+            head.Controls.Add(clear);
+            head.Controls.Add(title);
             _log = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.None, Font = SwiftTheme.Mono, WordWrap = true, BorderStyle = BorderStyle.None, BackColor = SwiftTheme.Card(Dark), ForeColor = SwiftTheme.Text(Dark) };
             panel.Controls.Add(_log);
             panel.Controls.Add(head);
@@ -843,6 +892,158 @@ namespace DwgBatchPlotTool
             return p;
         }
 
+        /// <summary>按 FillWeight 一次性分配列宽, 之后只在窗口尺寸变化时重算。</summary>
+        private void ApplyGridColumnWidths()
+        {
+            if (_grid == null) return;
+            var cols = _grid.Columns.Cast<DataGridViewColumn>().Where(c => c.Visible).ToList();
+            int totalWeight = (int)Math.Round(cols.Sum(c => c.FillWeight));
+            if (totalWeight <= 0 || cols.Count == 0) return;
+            int avail = Math.Max(240, _grid.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2);
+            int used = 0;
+            for (int i = 0; i < cols.Count; i++)
+            {
+                int w;
+                if (i == cols.Count - 1) w = avail - used;
+                else
+                {
+                    double share = (double)cols[i].FillWeight * avail / totalWeight;
+                    w = Math.Max(cols[i].MinimumWidth, (int)Math.Round(share));
+                }
+                if (w < 20) w = 20;
+                cols[i].Width = w;
+                used += w;
+            }
+        }
+
+        // ---------------------------------------------------------------- 文件夹控制行
+
+        private static string FolderKey(string dir)
+        {
+            string d = (dir ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return FolderPrefix + d;
+        }
+
+        private static bool IsFolderKey(string key)
+        {
+            return !string.IsNullOrEmpty(key) && key.StartsWith(FolderPrefix, StringComparison.Ordinal);
+        }
+
+        private static bool IsFolderRow(DataGridViewRow row)
+        {
+            return row != null && IsFolderKey(Cell(row, "path"));
+        }
+
+        private static string FolderDisplayName(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return "(未分组)";
+            string d = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string name = Path.GetFileName(d);
+            return string.IsNullOrEmpty(name) ? d : name;
+        }
+
+        private static string FolderNameText(string dir, int count, bool collapsed)
+        {
+            return (collapsed ? "▶  " : "▼  ") + FolderDisplayName(dir) + "  (" + count + ")";
+        }
+
+        private static Color FolderBackColor(bool dark)
+        {
+            return dark ? SwiftTheme.Fill(dark) : Color.FromArgb(238, 242, 248);
+        }
+
+        private static string FolderStatusSummary(List<Dictionary<string, object>> items)
+        {
+            int ok = 0, err = 0, running = 0;
+            foreach (var it in items)
+            {
+                string s = Str(it, "status");
+                if (s.StartsWith("成功")) ok++;
+                else if (s.StartsWith("失败")) err++;
+                else if (s.StartsWith("转换中")) running++;
+            }
+            if (err > 0) return "失败 " + err;
+            if (running > 0) return "转换中";
+            if (ok > 0) return "成功 " + ok + "/" + items.Count;
+            return items.Count + " 待处理";
+        }
+
+        /// <summary>文件夹行的值: 全部一致就显示该值, 全空显示「随全局」, 有分歧显示「（混合）」。</summary>
+        private static string CommonFolderValue(List<Dictionary<string, object>> items, string key)
+        {
+            if (items.Count == 0) return FollowGlobal;
+            string first = Str(items[0], key);
+            foreach (var it in items)
+                if (!string.Equals(first, Str(it, key), StringComparison.OrdinalIgnoreCase)) return Mixed;
+            return string.IsNullOrEmpty(first) ? FollowGlobal : first;
+        }
+
+        private string CommonFolderPlotStyle(List<Dictionary<string, object>> items)
+        {
+            if (items.Count == 0) return FollowGlobal;
+            string first = Str(items[0], "plotStyle");
+            foreach (var it in items)
+                if (!string.Equals(first, Str(it, "plotStyle"), StringComparison.OrdinalIgnoreCase)) return Mixed;
+            if (string.IsNullOrEmpty(first)) return FollowGlobal;
+            return PsName(first) ?? Path.GetFileName(first);
+        }
+
+        private List<string> FolderChildPaths(DataGridViewRow folderRow)
+        {
+            var paths = new List<string>();
+            if (!IsFolderRow(folderRow)) return paths;
+            string dir = Cell(folderRow, "dirFull");
+            foreach (DataGridViewRow r in _grid.Rows)
+            {
+                if (IsFolderRow(r)) continue;
+                if (!string.Equals(Cell(r, "dirFull"), dir, StringComparison.OrdinalIgnoreCase)) continue;
+                string p = Cell(r, "path");
+                if (p.Length > 0) paths.Add(p);
+            }
+            return paths;
+        }
+
+        /// <summary>右键批量操作: 选到文件夹行时等价于选中它下面的所有图纸。</summary>
+        private List<string> SelectedDrawingPaths()
+        {
+            var paths = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DataGridViewRow row in _grid.SelectedRows)
+            {
+                var list = IsFolderRow(row) ? FolderChildPaths(row) : new List<string> { Cell(row, "path") };
+                foreach (string p in list)
+                    if (p.Length > 0 && seen.Add(p)) paths.Add(p);
+            }
+            return paths;
+        }
+
+        private void ToggleFolder(DataGridViewRow row)
+        {
+            string key = Cell(row, "path");
+            if (!IsFolderKey(key)) return;
+            bool collapse = !_collapsedFolders.Contains(key);
+            if (collapse) _collapsedFolders.Add(key);
+            else _collapsedFolders.Remove(key);
+
+            string dir = Cell(row, "dirFull");
+            var children = FolderChildPaths(row);
+            row.Cells["name"].Value = FolderNameText(dir, children.Count, collapse);
+            foreach (DataGridViewRow r in _grid.Rows)
+            {
+                if (IsFolderRow(r)) continue;
+                if (!string.Equals(Cell(r, "dirFull"), dir, StringComparison.OrdinalIgnoreCase)) continue;
+                r.Visible = !collapse;
+                if (collapse) r.Selected = false;
+            }
+            _grid.Invalidate();
+        }
+
+        private void OpenFolderDir(DataGridViewRow row)
+        {
+            string dir = Cell(row, "dirFull");
+            if (dir.Length > 0) Api("open-dir", Obj("dir", dir), null);
+        }
+
         // ---------------------------------------------------------------- 状态渲染
 
         private void RefreshState()
@@ -885,10 +1086,8 @@ namespace DwgBatchPlotTool
 
             var names = GetStrings(st, "refNames").Where(x => x.Length > 0).ToArray();
 
-            // 800ms 轮询原本每次都 Rows.Clear() 重建整张表。打印样式下拉展开时
-            // 单元格处于编辑态, 重建会直接销毁正在显示的下拉, 表现为「点不开 / 一闪就没」。
-            // 编辑期间只跳过列表重建, 其它状态/日志照常刷新; 收起后下一帧再同步列表。
-            // 鼠标按住期间 (Capture) 同样跳过: 否则重建会换掉按下时的行对象, 抬起时的点击就丢了。
+            // 增量更新: 不清空整张表, 保留滚动位置/选中行/正在编辑的单元格, 列宽也不会被反复重算。
+            // 编辑或鼠标按下期间跳过, 收起后下一帧再同步。
             if (!_grid.IsCurrentCellInEditMode && !_grid.Capture)
             {
                 _rendering = true;
@@ -897,23 +1096,89 @@ namespace DwgBatchPlotTool
                     var ps = GetArray(st, "plotStyles");
                     _plotStyles = ps;
 
-                    var selectedPaths = new HashSet<string>(_grid.SelectedRows.Cast<DataGridViewRow>().Select(r => Cell(r, "path")), StringComparer.OrdinalIgnoreCase);
-                    _grid.Rows.Clear();
+                    string refKey = string.Join("\u0001", names);
+                    bool refChanged = refKey != _lastRefNamesKey;
+                    _lastRefNamesKey = refKey;
+                    string psKey = string.Join("\u0001", ps.Select(c => Str(c, "name")));
+                    bool psChanged = psKey != _lastPlotStylesKey;
+                    _lastPlotStylesKey = psKey;
+
+                    // 按目录分组, 保持后端返回的先后顺序; 每组前面放一条控制行
+                    var groups = new List<Tuple<string, string, List<Dictionary<string, object>>>>();
+                    var groupIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var it in items)
+                    {
+                        string dir = Str(it, "dir");
+                        string key = FolderKey(dir);
+                        int gi;
+                        if (!groupIndex.TryGetValue(key, out gi))
+                        {
+                            gi = groups.Count;
+                            groupIndex[key] = gi;
+                            groups.Add(Tuple.Create(key, dir, new List<Dictionary<string, object>>()));
+                        }
+                        groups[gi].Item3.Add(it);
+                    }
+                    var folderKeys = new HashSet<string>(groups.Select(g => g.Item1), StringComparer.OrdinalIgnoreCase);
+
+                    int firstRow = _grid.FirstDisplayedScrollingRowIndex;
+                    int firstCol = _grid.FirstDisplayedScrollingColumnIndex;
+                    int hOffset = _grid.HorizontalScrollingOffset;
+                    string firstPath = firstRow >= 0 && firstRow < _grid.Rows.Count ? Cell(_grid.Rows[firstRow], "path") : "";
+
+                    for (int i = _grid.Rows.Count - 1; i >= 0; i--)
+                    {
+                        string rp = Cell(_grid.Rows[i], "path");
+                        bool keep = IsFolderKey(rp) ? folderKeys.Contains(rp) : (rp.Length > 0 && paths.Contains(rp));
+                        if (!keep) _grid.Rows.RemoveAt(i);
+                    }
+
+                    var byPath = new Dictionary<string, DataGridViewRow>(StringComparer.OrdinalIgnoreCase);
+                    var byFolder = new Dictionary<string, DataGridViewRow>(StringComparer.OrdinalIgnoreCase);
+                    foreach (DataGridViewRow r in _grid.Rows)
+                    {
+                        string rp = Cell(r, "path");
+                        if (rp.Length == 0) continue;
+                        if (IsFolderKey(rp)) { if (!byFolder.ContainsKey(rp)) byFolder[rp] = r; }
+                        else if (!byPath.ContainsKey(rp)) byPath[rp] = r;
+                    }
+
                     foreach (var it in items)
                     {
                         string p = Str(it, "path");
+                        DataGridViewRow row;
+                        bool isNew = !byPath.TryGetValue(p, out row);
+                        if (isNew)
+                        {
+                            row = _grid.Rows[_grid.Rows.Add()];
+                            row.Cells["path"].Value = p;
+                            byPath[p] = row;
+                        }
+
                         string rawStatus = Str(it, "status");
-                        int idx = _grid.Rows.Add(
-                            Str(it, "name"), Str(it, "dir"), FmtSize(Int64(it, "size")),
-                            ShortStatus(rawStatus), Int64(it, "elapsed") > 0 ? (Int64(it, "elapsed") / 1000.0).ToString("0.0") + "s" : "",
-                            Str(it, "out"), "", Str(it, "scale"), "", Bool(it, "checked"));
-                        _grid.Rows[idx].Cells["path"].Value = p;
-                        _grid.Rows[idx].Cells["name"].ToolTipText = Str(it, "dir");
-                        _grid.Rows[idx].Cells["status"].ToolTipText = rawStatus;
-                        _grid.Rows[idx].Cells["out"].ToolTipText = Str(it, "out");
-                        var statusCell = _grid.Rows[idx].Cells["status"];
-                        if (rawStatus.StartsWith("成功")) statusCell.Style.ForeColor = SwiftTheme.Green;
-                        else if (rawStatus.StartsWith("失败")) statusCell.Style.ForeColor = SwiftTheme.Red;
+                        row.Cells["name"].Value = Str(it, "name");
+                        row.Cells["name"].Style.Padding = new Padding(Ui.S(24), 0, 0, 0);   // 文件夹内图纸轻微缩进
+                        row.Cells["size"].Value = FmtSize(Int64(it, "size"));
+                        row.Cells["status"].Value = ShortStatus(rawStatus);
+                        row.Cells["elapsed"].Value = Int64(it, "elapsed") > 0
+                            ? (Int64(it, "elapsed") / 1000.0).ToString("0.0") + "s" : "";
+                        row.Cells["out"].Value = Str(it, "out");
+                        row.Cells["scale"].Value = Str(it, "scale");
+                        row.Cells["checked"].Value = Bool(it, "checked");
+                        string fullDir = Str(it, "dir");
+                        string rel = Str(it, "rel");
+                        row.Cells["dir"].Value = rel.Length > 0 ? rel : fullDir;
+                        row.Cells["dirFull"].Value = fullDir;
+                        row.Visible = !_collapsedFolders.Contains(FolderKey(fullDir));
+                        if (!row.Visible) row.Selected = false;
+                        row.Cells["dir"].ToolTipText = fullDir;
+                        row.Cells["name"].ToolTipText = fullDir;
+                        row.Cells["status"].ToolTipText = rawStatus;
+                        row.Cells["out"].ToolTipText = Str(it, "out");
+
+                        var statusCell = row.Cells["status"];
+                        statusCell.Style.ForeColor = rawStatus.StartsWith("成功") ? SwiftTheme.Green
+                            : rawStatus.StartsWith("失败") ? SwiftTheme.Red : _grid.DefaultCellStyle.ForeColor;
 
                         // 参照名列: 已识别的块名做候选, 空值显示「随全局」, 手输的名字保留
                         string refCur = Str(it, "refName");
@@ -922,30 +1187,157 @@ namespace DwgBatchPlotTool
                             if (string.Equals(_refPending[p], refCur, StringComparison.OrdinalIgnoreCase)) _refPending.Remove(p);
                             else refCur = _refPending[p];
                         }
-                        string refShown = string.IsNullOrEmpty(refCur) ? "随全局" : refCur;
-                        var refCell = (DataGridViewComboBoxCell)_grid.Rows[idx].Cells["refName"];
-                        refCell.Items.Clear();
-                        refCell.Items.Add("随全局");
-                        foreach (string n in names) refCell.Items.Add(n);
-                        if (!refCell.Items.Contains(refShown)) refCell.Items.Add(refShown);
+                        string refShown = string.IsNullOrEmpty(refCur) ? FollowGlobal : refCur;
+                        var refCell = (DataGridViewComboBoxCell)row.Cells["refName"];
+                        bool refItemsChanged = refChanged || isNew;
+                        if (refItemsChanged)
+                        {
+                            refCell.Items.Clear();
+                            refCell.Items.Add(FollowGlobal);
+                            foreach (string n in names) refCell.Items.Add(n);
+                        }
+                        if (!refCell.Items.Contains(refShown)) { refCell.Items.Add(refShown); refItemsChanged = true; }
+                        if (refItemsChanged) SizeGridCellDropDown(refCell);
                         refCell.Value = refShown;
 
                         // 打印样式列: 候选项 + 当前值
-                        var cell = (DataGridViewComboBoxCell)_grid.Rows[idx].Cells["plotStyle"];
-                        cell.Items.Clear();
-                        cell.Items.Add("随全局");
-                        foreach (var c in ps) cell.Items.Add(Str(c, "name"));
+                        var cell = (DataGridViewComboBoxCell)row.Cells["plotStyle"];
+                        bool psItemsChanged = psChanged || isNew;
+                        if (psItemsChanged)
+                        {
+                            cell.Items.Clear();
+                            cell.Items.Add(FollowGlobal);
+                            foreach (var c in ps) cell.Items.Add(Str(c, "name"));
+                        }
                         string cur = Str(it, "plotStyle");
                         if (_psPending.ContainsKey(p))
                         {
                             if (string.Equals(_psPending[p], cur, StringComparison.OrdinalIgnoreCase)) _psPending.Remove(p);
                             else cur = _psPending[p];
                         }
-                        string shown = string.IsNullOrEmpty(cur) ? "随全局" : (PsName(cur) ?? "随全局");
-                        if (!cell.Items.Contains(shown)) cell.Items.Add(shown);
+                        string shown = string.IsNullOrEmpty(cur) ? FollowGlobal : (PsName(cur) ?? FollowGlobal);
+                        if (!cell.Items.Contains(shown)) { cell.Items.Add(shown); psItemsChanged = true; }
+                        if (psItemsChanged) SizeGridCellDropDown(cell);
                         cell.Value = shown;
-                        if (selectedPaths.Contains(p)) _grid.Rows[idx].Selected = true;
                     }
+
+                    // 文件夹控制行: 与文件行共用同一批列, 改一项即批量写回该目录所有图纸
+                    foreach (var g in groups)
+                    {
+                        string key = g.Item1, dir = g.Item2;
+                        var groupItems = g.Item3;
+                        DataGridViewRow row;
+                        bool isNew = !byFolder.TryGetValue(key, out row);
+                        if (isNew)
+                        {
+                            row = _grid.Rows[_grid.Rows.Add()];
+                            row.Cells["path"].Value = key;
+                            byFolder[key] = row;
+                        }
+
+                        bool collapsed = _collapsedFolders.Contains(key);
+                        row.Cells["dirFull"].Value = dir;
+                        row.Cells["name"].Value = FolderNameText(dir, groupItems.Count, collapsed);
+                        row.Cells["name"].Style.Padding = new Padding(0);
+                        row.Cells["name"].ToolTipText = "单击展开 / 折叠此文件夹";
+                        row.Cells["dir"].Value = dir;
+                        row.Cells["dir"].ToolTipText = dir;
+                        long totalSize = 0;
+                        foreach (var it in groupItems) totalSize += Int64(it, "size");
+                        row.Cells["size"].Value = FmtSize(totalSize);
+                        row.Cells["status"].Value = FolderStatusSummary(groupItems);
+                        row.Cells["status"].ToolTipText = "本文件夹共 " + groupItems.Count + " 个图纸";
+                        row.Cells["elapsed"].Value = "";
+                        row.Cells["out"].Value = "打开目录";
+                        row.Cells["out"].ToolTipText = dir;
+                        row.Cells["checked"].Value = groupItems.All(i => Bool(i, "checked"));
+                        row.Cells["scale"].Value = CommonFolderValue(groupItems, "scale");
+                        row.Cells["scale"].ToolTipText = "修改后应用到本文件夹全部图纸；「随全局」= 使用右侧全局比例";
+                        row.DefaultCellStyle.BackColor = FolderBackColor(Dark);
+                        row.DefaultCellStyle.SelectionBackColor = Dark ? SwiftTheme.Fill(Dark) : Color.FromArgb(214, 226, 244);
+                        row.DefaultCellStyle.Font = SwiftTheme.BodyBold;
+                        row.DefaultCellStyle.ForeColor = SwiftTheme.Text(Dark);
+
+                        // 参照名: 全一致显示该值, 有分歧显示「（混合）」
+                        string refBase = CommonFolderValue(groupItems, "refName");
+                        string refShown = refBase;
+                        string refPending;
+                        if (_folderRefPending.TryGetValue(key, out refPending))
+                        {
+                            if (string.Equals(refPending, refBase, StringComparison.OrdinalIgnoreCase)) _folderRefPending.Remove(key);
+                            else refShown = string.IsNullOrEmpty(refPending) ? FollowGlobal : refPending;
+                        }
+                        var refCell = (DataGridViewComboBoxCell)row.Cells["refName"];
+                        bool refItemsChanged = refChanged || isNew;
+                        if (refItemsChanged)
+                        {
+                            refCell.Items.Clear();
+                            refCell.Items.Add(FollowGlobal);
+                            refCell.Items.Add(Mixed);
+                            foreach (string n in names) refCell.Items.Add(n);
+                        }
+                        if (!refCell.Items.Contains(refShown)) { refCell.Items.Add(refShown); refItemsChanged = true; }
+                        if (refItemsChanged) SizeGridCellDropDown(refCell);
+                        refCell.Value = refShown;
+
+                        // 打印样式: 与文件行同源候选, 选一次批量写入该文件夹
+                        string psBase = CommonFolderPlotStyle(groupItems);
+                        string psShown = psBase;
+                        string psPending;
+                        if (_folderPsPending.TryGetValue(key, out psPending))
+                        {
+                            if (string.Equals(psPending, psBase, StringComparison.OrdinalIgnoreCase)) _folderPsPending.Remove(key);
+                            else psShown = string.IsNullOrEmpty(psPending) ? FollowGlobal : psPending;
+                        }
+                        var psCell = (DataGridViewComboBoxCell)row.Cells["plotStyle"];
+                        bool psItemsChanged = psChanged || isNew;
+                        if (psItemsChanged)
+                        {
+                            psCell.Items.Clear();
+                            psCell.Items.Add(FollowGlobal);
+                            psCell.Items.Add(Mixed);
+                            foreach (var c in ps) psCell.Items.Add(Str(c, "name"));
+                        }
+                        if (!psCell.Items.Contains(psShown)) { psCell.Items.Add(psShown); psItemsChanged = true; }
+                        if (psItemsChanged) SizeGridCellDropDown(psCell);
+                        psCell.Value = psShown;
+                    }
+
+                    // 按「控制行 + 子文件」的顺序重排; 只有分组变化时才真的搬行
+                    var desired = new List<DataGridViewRow>();
+                    foreach (var g in groups)
+                    {
+                        desired.Add(byFolder[g.Item1]);
+                        foreach (var it in g.Item3) desired.Add(byPath[Str(it, "path")]);
+                    }
+                    if (_grid.Rows.Count == desired.Count)
+                    {
+                        for (int i = 0; i < desired.Count; i++)
+                        {
+                            if (ReferenceEquals(_grid.Rows[i], desired[i])) continue;
+                            var move = desired[i];
+                            _grid.Rows.RemoveAt(move.Index);
+                            _grid.Rows.Insert(i, move);
+                        }
+                    }
+
+                    try
+                    {
+                        int target = -1;
+                        if (firstPath.Length > 0)
+                        {
+                            for (int i = 0; i < _grid.Rows.Count; i++)
+                            {
+                                if (string.Equals(Cell(_grid.Rows[i], "path"), firstPath, StringComparison.OrdinalIgnoreCase))
+                                { target = i; break; }
+                            }
+                        }
+                        if (target >= 0 && target < _grid.Rows.Count) _grid.FirstDisplayedScrollingRowIndex = target;
+                        else if (firstRow >= 0 && firstRow < _grid.Rows.Count) _grid.FirstDisplayedScrollingRowIndex = firstRow;
+                        if (firstCol >= 0 && firstCol < _grid.Columns.Count) _grid.FirstDisplayedScrollingColumnIndex = firstCol;
+                        _grid.HorizontalScrollingOffset = hOffset;
+                    }
+                    catch { }
                 }
                 finally { _rendering = false; }
             }
@@ -1051,17 +1443,51 @@ namespace DwgBatchPlotTool
 
         // ---------------------------------------------------------------- 事件
 
+        private void ApplyFolderBatch(DataGridViewRow row, string field, object value)
+        {
+            var paths = FolderChildPaths(row);
+            if (paths.Count == 0) return;
+            Api("batch-set", Obj("paths", paths, "changes", Obj(field, value)), delegate { RefreshState(); });
+        }
+
         private void GridCellChanged(object sender, DataGridViewCellEventArgs e)
         {
             if (_rendering || _checkToggling || e.RowIndex < 0 || e.ColumnIndex < 0) return;
             var row = _grid.Rows[e.RowIndex];
             string p = Cell(row, "path");
             string name = _grid.Columns[e.ColumnIndex].Name;
+
+            // 文件夹控制行: 一次写入该目录下所有图纸
+            if (IsFolderRow(row))
+            {
+                string v = Cell(row, e.ColumnIndex);
+                if (v == Mixed) return;   // 「（混合）」只是显示状态, 不作为设置值
+                if (name == "refName")
+                {
+                    if (v == FollowGlobal) v = "";
+                    _folderRefPending[p] = v;
+                    ApplyFolderBatch(row, "refName", v);
+                }
+                else if (name == "scale")
+                {
+                    if (v == FollowGlobal) v = "";
+                    ApplyFolderBatch(row, "scale", v);
+                }
+                else if (name == "plotStyle")
+                {
+                    if (v == FollowGlobal) v = "";
+                    else { var it = PsPath(v); if (it != null) v = it; }
+                    _folderPsPending[p] = v;
+                    ApplyFolderBatch(row, "plotStyle", v);
+                }
+                return;
+            }
+
             string body = null;
             if (name == "refName")
             {
                 string v = Cell(row, e.ColumnIndex);
-                if (v == "随全局") v = "";
+                if (v == FollowGlobal) v = "";
                 _refPending[p] = v;
                 body = "{\"path\":" + _json.Serialize(p) + ",\"refName\":" + _json.Serialize(v) + "}";
             }
@@ -1069,7 +1495,7 @@ namespace DwgBatchPlotTool
             else if (name == "plotStyle")
             {
                 string v = Cell(row, e.ColumnIndex);
-                if (v == "随全局") v = "";
+                if (v == FollowGlobal) v = "";
                 else { var it = PsPath(v); if (it != null) v = it; }
                 _psPending[p] = v;
                 body = "{\"path\":" + _json.Serialize(p) + ",\"plotStyle\":" + _json.Serialize(v) + "}";
@@ -1086,7 +1512,9 @@ namespace DwgBatchPlotTool
             if (e.Button == MouseButtons.Left && e.RowIndex >= 0 && e.ColumnIndex >= 0
                 && _grid.Columns[e.ColumnIndex].Name == "out")
             {
-                OpenOutput(_grid.Rows[e.RowIndex]);
+                var row = _grid.Rows[e.RowIndex];
+                if (IsFolderRow(row)) OpenFolderDir(row);
+                else OpenOutput(row);
                 return;
             }
             if (e.Button == MouseButtons.Right && e.RowIndex >= 0)
@@ -1113,6 +1541,11 @@ namespace DwgBatchPlotTool
             if (e.Button != MouseButtons.Left || e.RowIndex < 0 || e.ColumnIndex < 0) return;
             var row = _grid.Rows[e.RowIndex];
             string name = _grid.Columns[e.ColumnIndex].Name;
+            if (IsFolderRow(row) && name == "name")
+            {
+                ToggleFolder(row);
+                return;
+            }
             if (name == "checked")
             {
                 ToggleCheckCell(row);
@@ -1134,9 +1567,11 @@ namespace DwgBatchPlotTool
             string col = _grid.Columns[e.ColumnIndex].Name;
             if (col != "checked" && col != "refName" && col != "plotStyle") return;
 
+            bool folder = IsFolderRow(_grid.Rows[e.RowIndex]);
             bool selected = (e.State & DataGridViewElementStates.Selected) != 0;
             Color bg = selected ? e.CellStyle.SelectionBackColor : e.CellStyle.BackColor;
-            if (bg.IsEmpty) bg = SwiftTheme.Card(Dark);
+            if (bg.IsEmpty) bg = folder ? FolderBackColor(Dark) : SwiftTheme.Card(Dark);
+            Color innerBg = folder ? bg : SwiftTheme.Card(Dark);
 
             if (col == "checked")
             {
@@ -1145,7 +1580,7 @@ namespace DwgBatchPlotTool
                     e.CellBounds.Left + (e.CellBounds.Width - 14) / 2,
                     e.CellBounds.Top + (e.CellBounds.Height - 14) / 2, 14, 14);
                 bool on = e.Value is bool && (bool)e.Value;
-                ThemeDraw.Check(e.Graphics, box, on, on ? SwiftTheme.Accent : SwiftTheme.Card(Dark),
+                ThemeDraw.Check(e.Graphics, box, on, on ? SwiftTheme.Accent : innerBg,
                     on ? SwiftTheme.Accent : SwiftTheme.Sep(Dark), Color.White);
                 e.Handled = true;
                 return;
@@ -1155,7 +1590,7 @@ namespace DwgBatchPlotTool
             var r = new Rectangle(e.CellBounds.Left + 2, e.CellBounds.Top + 3, e.CellBounds.Width - 4, e.CellBounds.Height - 6);
             using (var path = CardPanel.RoundRect(r, 4))
             {
-                using (var brush = new SolidBrush(SwiftTheme.Card(Dark))) e.Graphics.FillPath(brush, path);
+                using (var brush = new SolidBrush(innerBg)) e.Graphics.FillPath(brush, path);
                 using (var pen = new Pen(SwiftTheme.SoftSep(Dark))) e.Graphics.DrawPath(pen, path);
             }
             var textRect = new Rectangle(r.Left + 5, r.Top, Math.Max(1, r.Width - 20), r.Height);
@@ -1176,8 +1611,15 @@ namespace DwgBatchPlotTool
             try
             {
                 cell.Value = next;
-                string p = Cell(row, "path");
-                Api("check", Obj("path", p, "checked", next), null);
+                if (IsFolderRow(row))
+                {
+                    ApplyFolderBatch(row, "checked", next);
+                }
+                else
+                {
+                    string p = Cell(row, "path");
+                    Api("check", Obj("path", p, "checked", next), null);
+                }
             }
             finally { _checkToggling = false; }
         }
@@ -1196,7 +1638,7 @@ namespace DwgBatchPlotTool
             // 参照名允许输入候选里没有的名字; 打印样式只能从已有的 CTB/STB 里选
             cb.DropDownStyle = col == "refName" ? ComboBoxStyle.DropDown : ComboBoxStyle.DropDownList;
             ThemeDraw.ThemeCombo(cb, Dark);
-            cb.DropDownWidth = Math.Max(cb.DropDownWidth, Math.Max(260, cb.Width * 2));
+            SizeGridDropDown(cb);
             int row = _grid.CurrentCell.RowIndex;
             int colIndex = _grid.CurrentCell.ColumnIndex;
             BeginInvoke(new Action(() =>
@@ -1209,9 +1651,43 @@ namespace DwgBatchPlotTool
             }));
         }
 
+        /// <summary>
+        /// 按候选文本实测下拉宽度: 尽量显示完整, 同时限制最大宽度。
+        /// DataGridView 会用自己的 Cell.DropDownWidth 覆盖编辑控件, 所以两边都要设。
+        /// </summary>
+        private static int MeasuredDropDownWidth(IEnumerable<object> items, Font font, int minWidth)
+        {
+            const int maxWidth = 420; // 96 dpi 下的上限, 高 dpi 按 Ui.S 放大
+            int contentWidth = 0;
+            var flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+            font = font ?? SystemFonts.DefaultFont;
+            foreach (object item in items)
+            {
+                string text = item == null ? string.Empty : Convert.ToString(item);
+                var size = TextRenderer.MeasureText(text ?? string.Empty, font, new Size(int.MaxValue, int.MaxValue), flags);
+                contentWidth = Math.Max(contentWidth, size.Width);
+            }
+            // ComboItem 左右各留 6px, 再给竖向滚动条和边框留位置
+            int width = contentWidth + 14 + SystemInformation.VerticalScrollBarWidth + 2;
+            return Math.Min(Ui.S(maxWidth), Math.Max(minWidth, width));
+        }
+
+        private static void SizeGridDropDown(ComboBox cb)
+        {
+            cb.DropDownWidth = MeasuredDropDownWidth(cb.Items.Cast<object>(), cb.Font, Math.Max(cb.Width, Ui.S(160)));
+        }
+
+        private static void SizeGridCellDropDown(DataGridViewComboBoxCell cell)
+        {
+            var font = cell.InheritedStyle.Font ?? cell.OwningColumn?.DefaultCellStyle.Font
+                       ?? cell.DataGridView?.Font ?? SystemFonts.DefaultFont;
+            cell.DropDownWidth = MeasuredDropDownWidth(cell.Items.Cast<object>(), font,
+                Math.Max(cell.OwningColumn?.Width ?? 0, Ui.S(160)));
+        }
+
         private void RemoveSelected()
         {
-            var paths = _grid.SelectedRows.Cast<DataGridViewRow>().Select(r => Cell(r, "path")).Where(x => x.Length > 0).ToArray();
+            var paths = SelectedDrawingPaths().ToArray();
             if (paths.Length == 0) { Msg("请先在列表里选择要移除的文件"); return; }
             Api("remove", Obj("paths", paths), delegate { RefreshState(); });
         }
@@ -1229,7 +1705,7 @@ namespace DwgBatchPlotTool
 
         private void BatchDialog(string kind)
         {
-            var paths = _grid.SelectedRows.Cast<DataGridViewRow>().Select(r => Cell(r, "path")).Where(x => x.Length > 0).ToArray();
+            var paths = SelectedDrawingPaths().ToArray();
             if (paths.Length == 0) { Msg("请先选择文件"); return; }
             string title = kind == "plotStyle" ? "统一指定打印样式" : kind == "scale" ? "统一设置比例" : "统一设置参照名";
             string hint = kind == "scale" ? "格式 1:100 或 100，留空 = 随全局" : "留空 = 随全局";
@@ -1256,7 +1732,7 @@ namespace DwgBatchPlotTool
 
         private void BatchCmd(string act)
         {
-            var paths = _grid.SelectedRows.Cast<DataGridViewRow>().Select(r => Cell(r, "path")).Where(x => x.Length > 0).ToArray();
+            var paths = SelectedDrawingPaths().ToArray();
             if (paths.Length == 0) { Msg("请先选择文件"); return; }
             if (act == "remove") { Api("remove", Obj("paths", paths), delegate { RefreshState(); }); return; }
             object changes = act == "clearOverrides" ? Obj("clearOverrides", true) : Obj("checked", act == "on");
