@@ -1530,7 +1530,25 @@ namespace ODADrawingTools
                     if (obj is DBText || obj is MText)
                     {
                       try { ((Entity)obj).LineWeight = LineWeight.LineWeight000; fixedCount++; } catch { }
+                      continue;
                     }
+                    // 属性块的文字(ATTRIB)挂在 INSERT 下而非块表记录里, 同样要归零
+                    BlockReference br = obj as BlockReference;
+                    if (br == null) continue;
+                    try
+                    {
+                      foreach (object o in (System.Collections.IEnumerable)br.AttributeCollection)
+                      {
+                        DBText at = o as DBText;
+                        if (at == null && o is ObjectId)
+                        {
+                          try { at = ((ObjectId)o).GetObject(OpenMode.ForWrite) as DBText; } catch { }
+                        }
+                        if (at == null) continue;
+                        try { at.LineWeight = LineWeight.LineWeight000; fixedCount++; } catch { }
+                      }
+                    }
+                    catch { }
                   }
                 }
                 catch { }
@@ -1596,7 +1614,35 @@ namespace ODADrawingTools
                   using (DBObject obj = id.GetObject(OpenMode.ForWrite))
                   {
                     DBText t = obj as DBText;
-                    if (t == null) continue;
+                    if (t == null)
+                    {
+                      // 属性块的文字(ATTRIB)挂在 INSERT 下而非块表记录里, 同样套用样式宽度因子
+                      BlockReference br = obj as BlockReference;
+                      if (br == null) continue;
+                      try
+                      {
+                        foreach (object o in (System.Collections.IEnumerable)br.AttributeCollection)
+                        {
+                          DBText at = o as DBText;
+                          if (at == null && o is ObjectId)
+                          {
+                            try { at = ((ObjectId)o).GetObject(OpenMode.ForWrite) as DBText; } catch { }
+                          }
+                          if (at == null) continue;
+                          double asc;
+                          if (!shxScale.TryGetValue(at.TextStyleId, out asc)) continue;
+                          if (Math.Abs(asc - 1.0) < 0.001) continue;
+                          if (Math.Abs(at.WidthFactor - 1.0) < 0.001)
+                          {
+                            try { at.WidthFactor = asc; fixedCount++; } catch { }
+                          }
+                          else if (Math.Abs(at.WidthFactor - asc) < 0.001)
+                            alreadyStyled++;
+                        }
+                      }
+                      catch { }
+                      continue;
+                    }
                     scanned++;
                     double scale;
                     if (!shxScale.TryGetValue(t.TextStyleId, out scale)) continue;
