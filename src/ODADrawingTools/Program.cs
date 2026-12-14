@@ -232,8 +232,37 @@ namespace ODADrawingTools
         }
       }
       s = Regex.Replace(s, @"\s*\((?:TrueType|OpenType)\)\s*$", "", RegexOptions.IgnoreCase);
+      // 图纸里的字体名可能混入撇号/引号类杂字符(如 "FSDB_E'.shx" 对应磁盘上的 Fsdb_e.shx)，
+      // 匹配时把这些字符去掉，避免内部名比对失配。
+      s = CleanQuotes(s);
       s = Regex.Replace(s, @"\s+", " ");
       return s.ToLowerInvariant();
+    }
+
+    // 去掉字体名中的撇号/引号类字符（半角与全角变体都算）。
+    internal static string CleanQuotes(string value)
+    {
+      if (string.IsNullOrEmpty(value)) return value ?? "";
+      StringBuilder sb = new StringBuilder(value.Length);
+      foreach (char c in value)
+      {
+        switch (c)
+        {
+          case '\'':      // 半角撇号 '
+          case '\u2018':  // ‘
+          case '\u2019':  // ’
+          case '\u0060':  // `
+          case '\u00B4':  // ´
+          case '\u201C':  // “
+          case '\u201D':  // ”
+          case '\"':      // "
+            continue;
+          default:
+            sb.Append(c);
+            break;
+        }
+      }
+      return sb.ToString();
     }
 
     static ushort ReadU16BE(byte[] b, int i)
@@ -390,6 +419,9 @@ namespace ODADrawingTools
       bool isFont = hint == FindFileHint.FontFile
                  || hint == FindFileHint.CompiledShapeFile
                  || hint == FindFileHint.TrueTypeFontFile;
+      // 全量请求日志: 直连命中等静默路径此前不打日志, 排查字体问题时看不到完整请求流
+      if (isFont)
+        Console.Error.WriteLine("INFO: [FindFile] 请求 '" + file + "' hint=" + hint);
       bool isPlotStyle = false;
       if (!isFont)
       {
@@ -409,6 +441,14 @@ namespace ODADrawingTools
       }
       else if (isFont)
       {
+        // 常见别名: 设计单位字体库里的 "FSGB2312.ttf"(仿宋_GB2312 的常见改名) 在
+        // 本机通常不存在，缺了会整样式回退 ODA 默认字体(粗黑替代字形)。
+        // 磁盘/字体目录里普遍有 仿宋_GB2312.ttf / SIMFANG.TTF，按别名重定向。
+        if (file.Trim().Equals("FSGB2312.ttf", StringComparison.OrdinalIgnoreCase))
+        {
+          Console.Error.WriteLine("INFO: [FindFile] 'FSGB2312.ttf' 按别名改查 仿宋_GB2312");
+          file = "仿宋_GB2312.ttf";
+        }
         // 字体搜索: 界面指定的字体目录(DWGBP_FONTS) → exe 同目录及其 Fonts 子目录
         // → 主程序 exe 目录下的 Fonts 子目录 → exe 同目录
         // (工具部署于 主程序路径/ODA/ 下, 主程序字体位于 主程序路径/Fonts/)
@@ -422,10 +462,17 @@ namespace ODADrawingTools
         dirs.Add(Path.Combine(exeDir, "Fonts"));
         dirs.Add(Path.Combine(mainDir, "Fonts"));
         dirs.Add(exeDir);
+        // 图纸里的字体名可能带杂字符(如 "FSDB_E'.shx")，清理后再试一遍。
+        string cleanedFile = FontNameResolver.CleanQuotes(file);
         foreach (string dir in dirs)
         {
           string p = Path.Combine(dir, file);
           if (File.Exists(p)) return p;
+          if (cleanedFile != file)
+          {
+            p = Path.Combine(dir, cleanedFile);
+            if (File.Exists(p)) return p;
+          }
         }
         // 新增：按字体内部名匹配（TTF name 表 / SHX unifont 头名）。
         // 可处理图纸引用 "仿宋_GB2312"、磁盘上却是 "SIMFANG.TTF" 这类情形。
@@ -447,6 +494,14 @@ namespace ODADrawingTools
           {
             if (string.Equals(Path.GetFileName(f), file, StringComparison.OrdinalIgnoreCase))
               return f;
+            // 文件名去掉杂字符后再比对（如 "FSDB_E'.shx" ↔ "Fsdb_e.shx"）
+            if (cleanedFile != file
+                && string.Equals(FontNameResolver.CleanQuotes(Path.GetFileName(f)), cleanedFile,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+              Console.Error.WriteLine("INFO: [FindFile] font请求 '" + file + "' 清理杂字符后解析为 " + f);
+              return f;
+            }
           }
         }
         // TTF 找不到时回退 Windows 系统字体目录：
@@ -670,6 +725,8 @@ namespace ODADrawingTools
           HostApplicationServices.WorkingDatabase = database;
           ApplyNonPlotLayersOff(database);
           FixEmptyTextStyles(database);
+          FixMTextToText(database);
+          NormalizeTextLineWeight(database);
           NormalizeTextJustification(database);
 
           // ---------- 应用 CTB / STB 打印样式表 ----------
@@ -1269,6 +1326,138 @@ namespace ODADrawingTools
           }
         }
       }
+    }
+
+    // MText 的中文在 ODA 4.02 渲染管线里不走样式的大字体(SHX)，会回退成宋体 TTF
+    // (TEXT 实体则正确使用 FileName+BigFont 渲染)。图框/标注文字几乎全是 MText，
+    // 于是同一份图纸里 TEXT 正常、MText 的中文字形不对。
+    // 这里把"内容简单"的单行 MText 转成等价 DBText（TEXT 渲染路径正确）：
+    // - 去掉附件码 \A0;/\A1;/\A2;
+    // - 含换行(\P)、堆叠(\S)、行内格式(\f \F \H \W \T \Q \C \c \L \l \O \K)、
+    //   花括号分组、转义反斜杠或过长的内容保持 MText 不动，避免破坏复杂排版。
+    static readonly Regex MTextAttachmentCode = new Regex(@"^\\A[012];", RegexOptions.IgnoreCase);
+    static readonly Regex MTextComplexCode = new Regex(@"\\[AaPSfFHWQTQcClOKN{}~]", RegexOptions.IgnoreCase);
+
+    static void FixMTextToText(Database database)
+    {
+      int converted = 0, kept = 0;
+      using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
+      {
+        List<ObjectId> btrIds = new List<ObjectId>();
+        foreach (ObjectId btrId in bt) btrIds.Add(btrId);
+        using (Transaction tr = database.TransactionManager.StartTransaction())
+        {
+          foreach (ObjectId btrId in btrIds)
+          {
+            List<ObjectId> ids = new List<ObjectId>();
+            try
+            {
+              BlockTableRecord br = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+              foreach (ObjectId id in br) ids.Add(id);
+            }
+            catch { continue; }
+            foreach (ObjectId id in ids)
+            {
+              MText mt = null;
+              try { mt = tr.GetObject(id, OpenMode.ForRead) as MText; } catch { }
+              if (mt == null) continue;
+
+              string raw = "";
+              try { raw = mt.Contents ?? ""; } catch { }
+              string clean = MTextAttachmentCode.Replace(raw, "").Trim();
+              if (clean.Length == 0 || clean.Length > 200
+                  || MTextComplexCode.IsMatch(clean)
+                  || clean.Contains("\\\\"))
+              {
+                kept++;
+                continue;
+              }
+
+              Point3d loc = Point3d.Origin;
+              double rot = 0, height = 2.0;
+              string styleName = "Standard", layerName = "0";
+              int colorIndex = 7;
+              try { loc = mt.Location; } catch { }
+              try { Vector3d dir = mt.Direction; rot = Math.Atan2(dir.Y, dir.X); }
+              catch { try { rot = mt.Rotation; } catch { } }
+              try { height = mt.TextHeight; } catch { }
+              try { styleName = mt.TextStyleName; } catch { }
+              try { layerName = mt.Layer; } catch { }
+              try { colorIndex = mt.ColorIndex; } catch { }
+              AttachmentPoint ap = AttachmentPoint.BaseLeft;
+              try { ap = mt.Attachment; } catch { }
+
+              BlockTableRecord bw = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForWrite);
+              using (DBText txt = new DBText())
+              {
+                txt.SetDatabaseDefaults();
+                txt.Layer = layerName;
+                txt.ColorIndex = colorIndex;
+                try { txt.Linetype = mt.Linetype; } catch { }
+                try { txt.LineWeight = mt.LineWeight; } catch { }
+                try { txt.TextStyleId = mt.TextStyleId; } catch { }
+                txt.Height = height;
+                txt.Rotation = rot;
+                txt.TextString = clean;
+                // MText AttachmentPoint(九宫格)与 DBText Justify 同为 AttachmentPoint
+                // 枚举且语义一一对应, 直接赋值; 与默认对齐不同时用对齐点定位
+                txt.Position = loc;
+                if (txt.Justify != ap)
+                {
+                  txt.Justify = ap;
+                  txt.AlignmentPoint = loc;
+                  txt.Position = loc;
+                  try { txt.AdjustAlignment(database); } catch { }
+                }
+                bw.AppendEntity(txt);
+                tr.AddNewlyCreatedDBObject(txt, true);
+              }
+              try { mt.UpgradeOpen(); mt.Erase(); } catch { }
+              converted++;
+            }
+          }
+          tr.Commit();
+        }
+      }
+      if (converted > 0)
+        Console.Error.WriteLine("INFO: MText→Text 转换 " + converted + " 个 (保留复杂 MText " + kept + " 个)");
+    }
+
+    // ODA 会把实体线宽应用到 SHX 文字笔画的几何上(SHXTextAsGeometry)，导致
+    // 文字笔画被线宽加粗、字形变糊；AutoCAD 渲染文字笔画永远是细线。
+    // 把所有文字实体(DBText/MText)的线宽强制设为 0.00mm(极细)，其它图元不受影响。
+    static void NormalizeTextLineWeight(Database database)
+    {
+      int fixedCount = 0;
+      using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
+      {
+        foreach (ObjectId btrId in bt)
+        {
+          try
+          {
+            using (BlockTableRecord btr = (BlockTableRecord)btrId.GetObject(OpenMode.ForRead))
+            {
+              foreach (ObjectId id in btr)
+              {
+                try
+                {
+                  using (DBObject obj = id.GetObject(OpenMode.ForWrite))
+                  {
+                    if (obj is DBText || obj is MText)
+                    {
+                      try { ((Entity)obj).LineWeight = LineWeight.LineWeight000; fixedCount++; } catch { }
+                    }
+                  }
+                }
+                catch { }
+              }
+            }
+          }
+          catch { }
+        }
+      }
+      if (fixedCount > 0)
+        Console.Error.WriteLine("INFO: 文字线宽归零 " + fixedCount + " 个 (SHX 笔画防加粗)");
     }
 
     // 应用 CTB/STB 打印样式表到数据库所有布局
@@ -2451,6 +2640,8 @@ namespace ODADrawingTools
           HostApplicationServices.WorkingDatabase = database;
           ApplyNonPlotLayersOff(database);
           FixEmptyTextStyles(database);
+          FixMTextToText(database);
+          NormalizeTextLineWeight(database);
           NormalizeTextJustification(database);
           ApplyCtb(database, ctb);
           var missingXRefs = new List<string>();
@@ -2530,6 +2721,8 @@ namespace ODADrawingTools
               HostApplicationServices.WorkingDatabase = database;
               ApplyNonPlotLayersOff(database);
               FixEmptyTextStyles(database);
+              FixMTextToText(database);
+              NormalizeTextLineWeight(database);
               NormalizeTextJustification(database);
               ApplyCtb(database, ctb);
               var missingXRefs = new List<string>();
@@ -2601,6 +2794,8 @@ namespace ODADrawingTools
               HostApplicationServices.WorkingDatabase = database;
               ApplyNonPlotLayersOff(database);
               FixEmptyTextStyles(database);
+              FixMTextToText(database);
+              NormalizeTextLineWeight(database);
               NormalizeTextJustification(database);
               ApplyCtb(database, ctb);
               var missingXRefs = new List<string>();

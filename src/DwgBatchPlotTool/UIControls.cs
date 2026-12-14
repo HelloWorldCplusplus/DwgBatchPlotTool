@@ -583,11 +583,32 @@ namespace DwgBatchPlotTool
 
     internal sealed class RoundCombo : ComboBox
     {
+        private const int GWL_STYLE = -16;
+        private const int ES_CENTER = 0x0001;
+        private const int ES_RIGHT = 0x0002;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string windowName);
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool InvalidateRect(IntPtr hWnd, IntPtr rect, bool erase);
+
         private readonly bool _dark;
         private ThemeDraw.ComboPainter _painter;
+        private bool _rightAlign;
 
         /// <summary>程序回填值时临时置 true, 避免 Clear/赋值触发自动保存和提示刷新。</summary>
         public bool SuppressChangeEvents;
+
+        /// <summary>可编辑下拉框的文本靠右显示 (ComboBox 没有 TextAlign 属性)。</summary>
+        public bool RightAlignText
+        {
+            get { return _rightAlign; }
+            set { if (_rightAlign == value) return; _rightAlign = value; if (IsHandleCreated) ApplyRightAlign(); }
+        }
 
         public RoundCombo(bool dark, bool editable)
         {
@@ -626,6 +647,25 @@ namespace DwgBatchPlotTool
                 _painter = new ThemeDraw.ComboPainter(this, _dark);
                 _painter.AssignHandle(Handle);
             }
+            ApplyRightAlign();
+        }
+
+        // 只改可编辑组合框内部的 Edit 控件, 下拉箭头仍留在右侧。
+        private void ApplyRightAlign()
+        {
+            if (!_rightAlign || DropDownStyle != ComboBoxStyle.DropDown || IsDisposed) return;
+            try
+            {
+                IntPtr edit = FindWindowEx(Handle, IntPtr.Zero, "Edit", null);
+                if (edit == IntPtr.Zero) return;
+                int style = GetWindowLong(edit, GWL_STYLE);
+                int next = (style & ~ES_CENTER) | ES_RIGHT;
+                if (next == style) return;
+                SetWindowLong(edit, GWL_STYLE, next);
+                InvalidateRect(edit, IntPtr.Zero, true);
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
         }
 
         protected override void Dispose(bool disposing)

@@ -372,7 +372,7 @@ namespace DwgBatchPlotTool
 
             AddGroup(root, Group("基本", new Control[]
             {
-                RowWithButtons("参照名", _refName = Combo(true, 130), Btn("明细", 60, ToggleRefPanel), Btn("重扫", 60, delegate { Api("rescan", null, delegate { RefreshState(); }); })),
+                RowWithButtons("全局参照名", _refName = Combo(true, 130), Btn("明细", 60, ToggleRefPanel), Btn("重扫", 60, delegate { Api("rescan", null, delegate { RefreshState(); }); })),
                 BuildRefPanel(),
                 Row("范围", _space = Combo(false, 140, "仅模型空间|0", "仅布局空间|1", "全部|2")),
                 Row("排序", _frameOrder = Combo(false, 160, "左右/上下|xrightydown", "左右/下上|xrightyup", "上下/左右|ydownxright", "下上/左右|yupxright")),
@@ -383,7 +383,7 @@ namespace DwgBatchPlotTool
                 Row("全局比例", Hint(_scale = Combo(true, 120), "全局比例: 如 1:100 或 100, 为空或为0表示自动计算")),
                 HintLine("为空或为0表示自动计算"),
                 Row("超时(秒)", Hint(_timeout = Combo(true, 120), "单个文件转换超过该秒数就终止")),
-                BrowseRow("字体", _fontsDir = Input(160), Btn("浏览", 46, delegate { PickFolderInto(_fontsDir); })),
+                BrowseRow("字体", RightAlign(_fontsDir = Input(160)), Btn("浏览", 46, delegate { PickFolderInto(_fontsDir); })),
             }));
 
             AddGroup(root, Group("图纸位置", new Control[]
@@ -397,7 +397,7 @@ namespace DwgBatchPlotTool
                 CheckRow("颜色", out _mono, "单色", out _plotstyles, "按样式"),
                 // 线宽和 CTB 分成两行: 样式表路径很长, 单独一行才能撑满整张卡片的宽度
                 Row("线宽", _lineweight = Combo(false, 110, "按图纸|0", "按比例|1", "不打印|2")),
-                FillRow("CTB", _ctb = Combo(true, 110)),
+                FillRow("全局ctb文件", RightAlign(_ctb = Combo(true, 110))),
             }));
 
             AddGroup(root, Group("输出", new Control[]
@@ -769,6 +769,16 @@ namespace DwgBatchPlotTool
             _comboTip.SetToolTip(t, t.Text);
             _comboTip.SetToolTip(t.Box, t.Text);
             return t;
+        }
+
+        /// <summary>长路径字段靠右显示, 宽度不够时优先看到文件名/末段目录。</summary>
+        private static T RightAlign<T>(T control) where T : Control
+        {
+            var combo = control as RoundCombo;
+            if (combo != null) combo.RightAlignText = true;
+            var input = control as RoundInput;
+            if (input != null) input.Box.TextAlign = HorizontalAlignment.Right;
+            return control;
         }
 
         private Button Btn(string text, int width, Action click)
