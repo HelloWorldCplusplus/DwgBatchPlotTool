@@ -729,6 +729,7 @@ namespace ODADrawingTools
           NormalizeTextLineWeight(database);
           NormalizeTextJustification(database);
           ApplyShxStyleWidthFactor(database);
+          FixMLeaderAndTableText(database);
 
           // ---------- 应用 CTB / STB 打印样式表 ----------
           if (ctb.Length > 0)
@@ -1344,7 +1345,7 @@ namespace ODADrawingTools
 
     static void FixMTextToText(Database database)
     {
-      int convertedBlocks = 0, convertedLines = 0, kept = 0;
+      int convertedBlocks = 0, convertedLines = 0, kept = 0, lossyTotal = 0;
       using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
       {
         List<ObjectId> btrIds = new List<ObjectId>();
@@ -1369,18 +1370,22 @@ namespace ODADrawingTools
               string raw = "";
               try { raw = mt.Contents ?? ""; } catch { }
               string body = MTextAttachmentCode.Replace(raw, "");
-              // \P 分段, 逐段做简单性检查(任一段含复杂格式则整块保留 MText)
+              // \P 分段, 逐段有损净化(堆叠/行内格式转普通文本); 净化后仍有残留指令
+              // (如 \N 分栏)时整块保留 MText
               string[] segs = body.Split(new string[] { "\\P" }, StringSplitOptions.None);
               List<string> lines = new List<string>();
               bool simple = true;
+              int lossy = 0;
               foreach (string seg in segs)
               {
-                if (seg.Length > 200 || MTextComplexCode.IsMatch(seg) || seg.Contains("\\\\"))
+                string s = SanitizeMTextContent(seg);
+                if (Regex.IsMatch(s, @"\\[A-Za-z]"))
                 {
                   simple = false;
                   break;
                 }
-                lines.Add(seg);
+                if (s != seg) lossy++;
+                lines.Add(s);
               }
               if (!simple || lines.All(string.IsNullOrWhiteSpace))
               {
@@ -1400,6 +1405,7 @@ namespace ODADrawingTools
               try { colorIndex = mt.ColorIndex; } catch { }
               AttachmentPoint ap = AttachmentPoint.BaseLeft;
               try { ap = mt.Attachment; } catch { }
+              lossyTotal += lossy;
               double lsf = 1.0;
               try { lsf = mt.LineSpacingFactor; } catch { }
               if (lsf < 0.25 || lsf > 4.0) lsf = 1.0;
@@ -1486,7 +1492,114 @@ namespace ODADrawingTools
         }
       }
       Console.Error.WriteLine("INFO: MText→Text 转换 " + convertedBlocks + " 块/" + convertedLines
-          + " 行 (保留复杂 MText " + kept + " 个)");
+          + " 行 (有损净化 " + lossyTotal + " 行, 保留 MText " + kept + " 个)");
+    }
+
+    // 有损净化 MText 段落内容, 使其可用单行 TEXT 正确渲染:
+    // - \S分子^分母; / \S分子#分母; → 分子／分母 (堆叠分数无法用单行表达, 用全角斜杠
+    //   形式——半角 "/" 在 fsdb_e 等 SHX 字体里无字形会渲染成 "?");
+    //   \S内容; (无分隔符) → 内容
+    // - \f/\F 字体、\H 字高、\W 宽度、\T 字距、\Q 倾角、\C/\c 颜色、\p 段落、\A 附件
+    //   等带参指令剥除, \L\l\O\o\K\k 上/下划线与斜体开关剥除(丢失对应装饰)
+    // - \~ → 空格; 花括号分组剥除; 字面 \\、\{、\} 还原
+    // - 净化后仍残留 \字母 指令(如 \N 分栏)由调用方判定整块保留 MText
+    static string SanitizeMTextContent(string s)
+    {
+      if (string.IsNullOrEmpty(s)) return s ?? "";
+      // ODA 将 MText 内容里的 "^X" 按 caret 转义解析为 16 位值 (X - 0x40):
+      // 字母→0x01-0x1A 控制字符, 数字/标点→U+FFEE-U+FFFF 回绕区(如 "^1"→U+FFF1、
+      // "^."→U+FFEE)。这会吃掉 \S 堆叠 "^" 分隔符后的首字符(\S1^1.5; → "1\uFFF1.5")。
+      // 反解 (c + 0x40) 还原为 "^"+X, 使下方堆叠正则能正确识别分隔符
+      s = Regex.Replace(s, "[\u0001-\u001F\uFFEE-\uFFFF]", m => "^" + (char)((m.Value[0] + 0x40) & 0xFFFF));
+      // \S堆叠: "^"/"#" 分隔符 → 全角斜杠(半角 "/" 在 fsdb_e 等 SHX 字体里无字形
+      // 会渲染成 "?"); 分隔符类再纳入 \uFFF0-\uFFFF 作兜底(ODA 转义残留)
+      s = Regex.Replace(s, @"\\S([^;{}]*?)[\^#\uFFF0-\uFFFF]([^;{}]*?);", "$1／$2", RegexOptions.IgnoreCase);
+      s = Regex.Replace(s, @"\\S([^;{}]*);", "$1", RegexOptions.IgnoreCase);
+      s = s.Replace("\\~", " ");
+      // 占位符用私有区字符, 避免与 ODA "^X" 转义产生的 0x01-0x1A 控制字符冲突
+      s = s.Replace("\\\\", "\uE001");
+      s = s.Replace("\\{", "\uE002").Replace("\\}", "\uE003");
+      s = Regex.Replace(s, @"\\[fF][^;]*;", "");
+      s = Regex.Replace(s, @"\\[HWTQCAcp][^;]*;", "");
+      s = Regex.Replace(s, @"\\[LlOoKk]", "");
+      s = s.Replace("{", "").Replace("}", "");
+      s = s.Replace("\uE001", "\\").Replace("\uE002", "{").Replace("\uE003", "}");
+      return s;
+    }
+
+    // 多重引线(MLeader)的内嵌文字与表格(Table)单元格文字同样走 ODA 的 MText 渲染
+    // 路径, 中文会回退宋体 TTF 且格式码可能渲染异常。这里对两者做有损净化:
+    // 堆叠转斜杠、剥除行内格式指令。内嵌文字的字体/宽度因子缺陷无法在渲染端根治
+    // (MText 无实体级宽度因子), 属已知限制。
+    static void FixMLeaderAndTableText(Database database)
+    {
+      int mleaders = 0, cells = 0;
+      using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
+      {
+        foreach (ObjectId btrId in bt)
+        {
+          try
+          {
+            using (BlockTableRecord btr = (BlockTableRecord)btrId.GetObject(OpenMode.ForRead))
+            {
+              foreach (ObjectId id in btr)
+              {
+                try
+                {
+                  using (DBObject obj = id.GetObject(OpenMode.ForWrite))
+                  {
+                    MLeader ml = obj as MLeader;
+                    if (ml != null)
+                    {
+                      try
+                      {
+                        if (ml.ContentType != ContentType.MTextContent) continue;
+                        using (MText emb = ml.MText)
+                        {
+                          if (emb == null) continue;
+                          string s = emb.Contents ?? "";
+                          string san = SanitizeMTextContent(s);
+                          if (san == s || san.Trim().Length == 0) continue;
+                          emb.Contents = san;
+                          mleaders++;
+                        }
+                      }
+                      catch { }
+                      continue;
+                    }
+                    Table tb = obj as Table;
+                    if (tb == null) continue;
+                    try
+                    {
+                      for (int r = 0; r < tb.NumRows; r++)
+                      {
+                        for (int c = 0; c < tb.NumColumns; c++)
+                        {
+                          try
+                          {
+                            string s = tb.GetTextString(r, c, 0);
+                            if (string.IsNullOrEmpty(s)) continue;
+                            string san = SanitizeMTextContent(s);
+                            if (san == s || san.Trim().Length == 0) continue;
+                            tb.SetTextString(r, c, 0, san);
+                            cells++;
+                          }
+                          catch { }
+                        }
+                      }
+                    }
+                    catch { }
+                  }
+                }
+                catch { }
+              }
+            }
+          }
+          catch { }
+        }
+      }
+      if (mleaders > 0 || cells > 0)
+        Console.Error.WriteLine("INFO: 多重引线/表格文字净化 " + mleaders + " 个引线/" + cells + " 个单元格");
     }
 
     // 按 MText 的属性创建等价 DBText (内容、样式、图层、颜色、线型、线宽、字高、旋转)
@@ -2851,6 +2964,7 @@ namespace ODADrawingTools
           NormalizeTextLineWeight(database);
           NormalizeTextJustification(database);
           ApplyShxStyleWidthFactor(database);
+          FixMLeaderAndTableText(database);
           ApplyCtb(database, ctb);
           var missingXRefs = new List<string>();
           List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
@@ -2933,6 +3047,7 @@ namespace ODADrawingTools
               NormalizeTextLineWeight(database);
               NormalizeTextJustification(database);
               ApplyShxStyleWidthFactor(database);
+              FixMLeaderAndTableText(database);
               ApplyCtb(database, ctb);
               var missingXRefs = new List<string>();
               List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
@@ -3007,6 +3122,7 @@ namespace ODADrawingTools
               NormalizeTextLineWeight(database);
               NormalizeTextJustification(database);
               ApplyShxStyleWidthFactor(database);
+              FixMLeaderAndTableText(database);
               ApplyCtb(database, ctb);
               var missingXRefs = new List<string>();
               List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
