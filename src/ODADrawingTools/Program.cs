@@ -728,6 +728,7 @@ namespace ODADrawingTools
           FixMTextToText(database);
           NormalizeTextLineWeight(database);
           NormalizeTextJustification(database);
+          ApplyShxStyleWidthFactor(database);
 
           // ---------- 应用 CTB / STB 打印样式表 ----------
           if (ctb.Length > 0)
@@ -1280,7 +1281,7 @@ namespace ODADrawingTools
               }
               else
               {
-                Console.Error.WriteLine("INFO: 样式 '" + tsr.Name + "' font=[" + fn + "] bigfont=[" + big + "] typeface=[" + face + "]");
+                Console.Error.WriteLine("INFO: 样式 '" + tsr.Name + "' font=[" + fn + "] bigfont=[" + big + "] typeface=[" + face + "] xscale=[" + tsr.XScale + "]");
               }
             }
           }
@@ -1331,16 +1332,19 @@ namespace ODADrawingTools
     // MText 的中文在 ODA 4.02 渲染管线里不走样式的大字体(SHX)，会回退成宋体 TTF
     // (TEXT 实体则正确使用 FileName+BigFont 渲染)。图框/标注文字几乎全是 MText，
     // 于是同一份图纸里 TEXT 正常、MText 的中文字形不对。
-    // 这里把"内容简单"的单行 MText 转成等价 DBText（TEXT 渲染路径正确）：
+    // 这里把"内容简单"的 MText 转成等价 DBText（TEXT 渲染路径正确）：
     // - 去掉附件码 \A0;/\A1;/\A2;
-    // - 含换行(\P)、堆叠(\S)、行内格式(\f \F \H \W \T \Q \C \c \L \l \O \K)、
-    //   花括号分组、转义反斜杠或过长的内容保持 MText 不动，避免破坏复杂排版。
+    // - 单行 MText 直接转一个 DBText，对齐方式按九宫格附件点一一对应；
+    // - 多行 MText(\P 分隔)逐行拆成多个 DBText，按 MText 行距(ActualHeight/行数)
+    //   与附件点锚定，行内前导空格(缩进)原样保留；
+    // - 段内含堆叠(\S)、行内格式(\f \F \H \W \T \Q \C \c \L \l \O \K)、花括号分组、
+    //   转义反斜杠或过长的内容保持 MText 不动，避免破坏复杂排版。
     static readonly Regex MTextAttachmentCode = new Regex(@"^\\A[012];", RegexOptions.IgnoreCase);
     static readonly Regex MTextComplexCode = new Regex(@"\\[AaPSfFHWQTQcClOKN{}~]", RegexOptions.IgnoreCase);
 
     static void FixMTextToText(Database database)
     {
-      int converted = 0, kept = 0;
+      int convertedBlocks = 0, convertedLines = 0, kept = 0;
       using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
       {
         List<ObjectId> btrIds = new List<ObjectId>();
@@ -1364,10 +1368,21 @@ namespace ODADrawingTools
 
               string raw = "";
               try { raw = mt.Contents ?? ""; } catch { }
-              string clean = MTextAttachmentCode.Replace(raw, "").Trim();
-              if (clean.Length == 0 || clean.Length > 200
-                  || MTextComplexCode.IsMatch(clean)
-                  || clean.Contains("\\\\"))
+              string body = MTextAttachmentCode.Replace(raw, "");
+              // \P 分段, 逐段做简单性检查(任一段含复杂格式则整块保留 MText)
+              string[] segs = body.Split(new string[] { "\\P" }, StringSplitOptions.None);
+              List<string> lines = new List<string>();
+              bool simple = true;
+              foreach (string seg in segs)
+              {
+                if (seg.Length > 200 || MTextComplexCode.IsMatch(seg) || seg.Contains("\\\\"))
+                {
+                  simple = false;
+                  break;
+                }
+                lines.Add(seg);
+              }
+              if (!simple || lines.All(string.IsNullOrWhiteSpace))
               {
                 kept++;
                 continue;
@@ -1375,52 +1390,121 @@ namespace ODADrawingTools
 
               Point3d loc = Point3d.Origin;
               double rot = 0, height = 2.0;
-              string styleName = "Standard", layerName = "0";
+              string layerName = "0";
               int colorIndex = 7;
               try { loc = mt.Location; } catch { }
               try { Vector3d dir = mt.Direction; rot = Math.Atan2(dir.Y, dir.X); }
               catch { try { rot = mt.Rotation; } catch { } }
               try { height = mt.TextHeight; } catch { }
-              try { styleName = mt.TextStyleName; } catch { }
               try { layerName = mt.Layer; } catch { }
               try { colorIndex = mt.ColorIndex; } catch { }
               AttachmentPoint ap = AttachmentPoint.BaseLeft;
               try { ap = mt.Attachment; } catch { }
+              double lsf = 1.0;
+              try { lsf = mt.LineSpacingFactor; } catch { }
+              if (lsf < 0.25 || lsf > 4.0) lsf = 1.0;
+
+              // 行距: 优先用 ODA 自己对这块 MText 布出的总高均摊到每行
+              double pitch = 1.66 * height * lsf;
+              try
+              {
+                double ah = mt.ActualHeight;
+                int n = Math.Max(lines.Count, 1);
+                if (ah > 0.4 * height && ah < 4.0 * height * n)
+                  pitch = ah / n;
+              }
+              catch { }
 
               BlockTableRecord bw = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForWrite);
-              using (DBText txt = new DBText())
+              if (lines.Count == 1)
               {
-                txt.SetDatabaseDefaults();
-                txt.Layer = layerName;
-                txt.ColorIndex = colorIndex;
-                try { txt.Linetype = mt.Linetype; } catch { }
-                try { txt.LineWeight = mt.LineWeight; } catch { }
-                try { txt.TextStyleId = mt.TextStyleId; } catch { }
-                txt.Height = height;
-                txt.Rotation = rot;
-                txt.TextString = clean;
-                // MText AttachmentPoint(九宫格)与 DBText Justify 同为 AttachmentPoint
-                // 枚举且语义一一对应, 直接赋值; 与默认对齐不同时用对齐点定位
-                txt.Position = loc;
-                if (txt.Justify != ap)
+                // 单行: 与原逻辑一致, 附件点九宫格直接映射为 DBText 对齐
+                string clean = lines[0].Trim();
+                if (clean.Length == 0) continue;
+                using (DBText txt = CreateTextFromMText(mt, clean, loc, height, rot, layerName, colorIndex, database))
                 {
-                  txt.Justify = ap;
-                  txt.AlignmentPoint = loc;
+                  // MText AttachmentPoint(九宫格)与 DBText Justify 同为 AttachmentPoint
+                  // 枚举且语义一一对应, 直接赋值; 与默认对齐不同时用对齐点定位
                   txt.Position = loc;
-                  try { txt.AdjustAlignment(database); } catch { }
+                  if (txt.Justify != ap)
+                  {
+                    txt.Justify = ap;
+                    txt.AlignmentPoint = loc;
+                    txt.Position = loc;
+                    try { txt.AdjustAlignment(database); } catch { }
+                  }
+                  bw.AppendEntity(txt);
+                  tr.AddNewlyCreatedDBObject(txt, true);
                 }
-                bw.AppendEntity(txt);
-                tr.AddNewlyCreatedDBObject(txt, true);
+                convertedBlocks++;
+                convertedLines++;
+              }
+              else
+              {
+                // 多行: 逐行转 DBText, TopLeft 锚定; 附件点决定块顶/中/底相对插入点的偏移
+                string aps = ap.ToString();
+                double vOff = aps.StartsWith("Middle") ? 0.5 : aps.StartsWith("Bottom") ? 1.0 : 0.0;
+                double hOff = 0.0;
+                if (aps.EndsWith("Center") || aps.EndsWith("Right"))
+                {
+                  try
+                  {
+                    double aw = mt.ActualWidth;
+                    hOff = aps.EndsWith("Center") ? -aw / 2 : -aw;
+                  }
+                  catch { }
+                }
+                double blockH = lines.Count * pitch;
+                double cos = Math.Cos(rot), sin = Math.Sin(rot);
+                for (int i = 0; i < lines.Count; i++)
+                {
+                  string seg = lines[i];
+                  if (seg.Trim().Length == 0) continue;  // 空行只占行距, 不建实体
+                  // 该行行顶相对插入点的局部偏移 (未旋转)
+                  double dx = hOff, dy = vOff * blockH - i * pitch;
+                  Point3d anchor = new Point3d(
+                      loc.X + dx * cos - dy * sin,
+                      loc.Y + dx * sin + dy * cos,
+                      loc.Z);
+                  using (DBText txt = CreateTextFromMText(mt, seg.TrimEnd(), anchor, height, rot, layerName, colorIndex, database))
+                  {
+                    txt.Justify = AttachmentPoint.TopLeft;
+                    txt.AlignmentPoint = anchor;
+                    txt.Position = anchor;
+                    try { txt.AdjustAlignment(database); } catch { }
+                    bw.AppendEntity(txt);
+                    tr.AddNewlyCreatedDBObject(txt, true);
+                  }
+                  convertedLines++;
+                }
+                convertedBlocks++;
               }
               try { mt.UpgradeOpen(); mt.Erase(); } catch { }
-              converted++;
             }
           }
           tr.Commit();
         }
       }
-      if (converted > 0)
-        Console.Error.WriteLine("INFO: MText→Text 转换 " + converted + " 个 (保留复杂 MText " + kept + " 个)");
+      Console.Error.WriteLine("INFO: MText→Text 转换 " + convertedBlocks + " 块/" + convertedLines
+          + " 行 (保留复杂 MText " + kept + " 个)");
+    }
+
+    // 按 MText 的属性创建等价 DBText (内容、样式、图层、颜色、线型、线宽、字高、旋转)
+    static DBText CreateTextFromMText(MText mt, string content, Point3d pos, double height,
+        double rot, string layerName, int colorIndex, Database database)
+    {
+      DBText txt = new DBText();
+      txt.SetDatabaseDefaults();
+      txt.Layer = layerName;
+      txt.ColorIndex = colorIndex;
+      try { txt.Linetype = mt.Linetype; } catch { }
+      try { txt.LineWeight = mt.LineWeight; } catch { }
+      try { txt.TextStyleId = mt.TextStyleId; } catch { }
+      txt.Height = height;
+      txt.Rotation = rot;
+      txt.TextString = content;
+      txt.Position = pos;
+      return txt;
     }
 
     // ODA 会把实体线宽应用到 SHX 文字笔画的几何上(SHXTextAsGeometry)，导致
@@ -1458,6 +1542,83 @@ namespace ODADrawingTools
       }
       if (fixedCount > 0)
         Console.Error.WriteLine("INFO: 文字线宽归零 " + fixedCount + " 个 (SHX 笔画防加粗)");
+    }
+
+    // ODA 渲染 SHX 文字(转几何)时不应用文字样式的宽度因子(XScale，TTF 样式则正常应用)，
+    // 宽体样式(如 BOM_Font 宽度因子 0.7)的文字被拉宽约 1/0.7 倍，长行附注溢出图框；
+    // AutoCAD 会应用该因子。这里把 SHX 样式的宽度因子写到实体级 WidthFactor 上
+    // (实体级 ODA 会应用)；实体已单独设置宽度因子的保持不变。
+    static void ApplyShxStyleWidthFactor(Database database)
+    {
+      Dictionary<ObjectId, double> shxScale = new Dictionary<ObjectId, double>();
+      try
+      {
+        using (TextStyleTable st = (TextStyleTable)database.TextStyleTableId.GetObject(OpenMode.ForRead))
+        {
+          foreach (ObjectId id in st)
+          {
+            try
+            {
+              using (TextStyleTableRecord tsr = (TextStyleTableRecord)id.GetObject(OpenMode.ForRead))
+              {
+                string fn = "", big = "";
+                try { fn = tsr.FileName ?? ""; } catch { }
+                try { big = tsr.BigFontFileName ?? ""; } catch { }
+                bool isShx = fn.ToLowerInvariant().EndsWith(".shx") || big.Trim().Length > 0;
+                double xs = tsr.XScale;
+                if (isShx && xs > 0.01 && Math.Abs(xs - 1.0) > 0.001)
+                  shxScale[id] = xs;
+              }
+            }
+            catch { }
+          }
+        }
+      }
+      catch (System.Exception ex)
+      {
+        Console.Error.WriteLine("WARN: 文字样式宽度因子读取失败: " + ex.Message);
+        return;
+      }
+
+      int fixedCount = 0, alreadyStyled = 0, scanned = 0;
+      using (BlockTable bt = (BlockTable)database.BlockTableId.GetObject(OpenMode.ForRead))
+      {
+        foreach (ObjectId btrId in bt)
+        {
+          try
+          {
+            using (BlockTableRecord btr = (BlockTableRecord)btrId.GetObject(OpenMode.ForRead))
+            {
+              foreach (ObjectId id in btr)
+              {
+                try
+                {
+                  using (DBObject obj = id.GetObject(OpenMode.ForWrite))
+                  {
+                    DBText t = obj as DBText;
+                    if (t == null) continue;
+                    scanned++;
+                    double scale;
+                    if (!shxScale.TryGetValue(t.TextStyleId, out scale)) continue;
+                    // 实体未单独设置宽度因子(仍为默认 1.0)时才套用样式因子，避免覆盖作者意图
+                    if (Math.Abs(t.WidthFactor - 1.0) < 0.001)
+                    {
+                      t.WidthFactor = scale;
+                      fixedCount++;
+                    }
+                    else if (Math.Abs(t.WidthFactor - scale) < 0.001)
+                      alreadyStyled++;
+                  }
+                }
+                catch { }
+              }
+            }
+          }
+          catch { }
+        }
+      }
+      Console.Error.WriteLine("INFO: SHX 宽度因子统计: 扫描DBText=" + scanned
+          + " 新设=" + fixedCount + " 已=样式值=" + alreadyStyled);
     }
 
     // 应用 CTB/STB 打印样式表到数据库所有布局
@@ -2643,6 +2804,7 @@ namespace ODADrawingTools
           FixMTextToText(database);
           NormalizeTextLineWeight(database);
           NormalizeTextJustification(database);
+          ApplyShxStyleWidthFactor(database);
           ApplyCtb(database, ctb);
           var missingXRefs = new List<string>();
           List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
@@ -2724,6 +2886,7 @@ namespace ODADrawingTools
               FixMTextToText(database);
               NormalizeTextLineWeight(database);
               NormalizeTextJustification(database);
+              ApplyShxStyleWidthFactor(database);
               ApplyCtb(database, ctb);
               var missingXRefs = new List<string>();
               List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
@@ -2797,6 +2960,7 @@ namespace ODADrawingTools
               FixMTextToText(database);
               NormalizeTextLineWeight(database);
               NormalizeTextJustification(database);
+              ApplyShxStyleWidthFactor(database);
               ApplyCtb(database, ctb);
               var missingXRefs = new List<string>();
               List<PlotJob> jobs = CollectPlotJobs(database, refer, space, pex.frameOrder, missingXRefs);
