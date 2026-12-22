@@ -1410,14 +1410,15 @@ namespace ODADrawingTools
               try { lsf = mt.LineSpacingFactor; } catch { }
               if (lsf < 0.25 || lsf > 4.0) lsf = 1.0;
 
-              // 行距: 优先用 ODA 自己对这块 MText 布出的总高均摊到每行
-              double pitch = 1.66 * height * lsf;
+              // 行距: 按 MText 自身的行距样式/系数计算。
+              // 不能用 ActualHeight/行数: ODA 在 MText 渲染路径里中文回退成较宽的 TTF,
+              // 长行会额外折行, ActualHeight 包含这些折行; 拆成 DBText 后长行按 SHX
+              // 正确宽度单行显示, 用折叠后的总高均摊会把行距放大近一倍(压进标题栏)。
+              double pitch = 1.66 * height * lsf;   // AtLeast: 单行字体的默认行距倍数
               try
               {
-                double ah = mt.ActualHeight;
-                int n = Math.Max(lines.Count, 1);
-                if (ah > 0.4 * height && ah < 4.0 * height * n)
-                  pitch = ah / n;
+                if (string.Equals(mt.LineSpacingStyle.ToString(), "Exact", StringComparison.OrdinalIgnoreCase))
+                  pitch = height * lsf;             // Exact: 直接等于字高×系数
               }
               catch { }
 
